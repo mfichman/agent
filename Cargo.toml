@@ -1,0 +1,87 @@
+[package]
+name = "agent"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "A small, native Rust coding agent with agent-owned SQLite memory"
+default-run = "agent"
+
+[features]
+default = ["host", "ui"]
+host = ["dep:sha2", "dep:rusqlite", "dep:reqwest", "dep:ignore", "dep:regex", "dep:tempfile", "dep:command-group", "dep:qrcode", "dep:httparse", "dep:image", "dep:html5ever", "dep:markup5ever_rcdom", "dep:rustls", "dep:windows-sys"]
+ui = ["dep:gpui", "dep:gpui-platform", "dep:gpui-component", "dep:gpui-kit-assets", "dep:futures"]
+web = ["ui", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:gloo-timers", "dep:gpui-web", "dep:wgpu"]
+# Lets `AGENT_UI_SNAPSHOT=out.png` save the first frames to a file, for checking the UI without a screen.
+snapshot = ["ui", "gpui/test-support", "gpui-platform/test-support"]
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_bytes = "0.11"
+toml = "0.8"
+rmp-serde = "1.3"
+base64 = "0.22"
+getrandom = "0.4"
+sha2 = { version = "0.10", optional = true }
+snow = "0.10.3"
+url = "2"
+qrcode = { version = "0.14", default-features = false, optional = true }
+httparse = { version = "1", optional = true }
+html5ever = { version = "0.27", optional = true }
+markup5ever_rcdom = { version = "0.3", optional = true }
+rusqlite = { version = "0.32", optional = true, features = ["bundled", "hooks", "limits"] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["blocking", "json", "rustls-tls"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
+ignore = { version = "0.4", optional = true }
+regex = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+command-group = { version = "5", optional = true }
+
+gpui = { package = "gpui-pre", version = "=0.3.16", optional = true }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16", optional = true }
+gpui-component = { version = "=0.13.0", optional = true }
+gpui-kit-assets = { version = "=0.13.0", optional = true }
+futures = { version = "0.3", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rcgen = "0.13.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+gpui-web = { package = "gpui-pre-web", version = "=0.3.16", default-features = false, optional = true }
+wgpu = { version = "30.0.1", default-features = false, features = ["webgpu"], optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+gloo-timers = { version = "0.3", features = ["futures"], optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+js-sys = { version = "0.3", optional = true }
+web-sys = { version = "0.3", features = ["BinaryType", "CustomEvent", "CustomEventInit", "Document", "Element", "Event", "History", "Location", "MessageEvent", "Storage", "WebSocket", "Window"], optional = true }
+
+[[bin]]
+name = "agent-web"
+path = "src/bin/web.rs"
+required-features = ["web"]
+
+[[bin]]
+name = "agent"
+path = "src/main.rs"
+required-features = ["host"]
+
+[profile.release]
+strip = "debuginfo"
+
+[build-dependencies]
+embed-resource = "3"
+flate2 = "1"
+
+
+[[example]]
+name = "ui_preview"
+required-features = ["ui"]

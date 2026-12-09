@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111315">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ecece8">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Agent">
+  <title>Agent</title>
+  <link data-trunk rel="copy-file" href="../assets/icon.ico">
+  <link rel="icon" type="image/x-icon" href="icon.ico">
+  <link data-trunk rel="copy-file" href="../assets/icon.svg">
+  <link rel="icon" type="image/svg+xml" href="icon.svg" sizes="any">
+  <link data-trunk rel="copy-file" href="../assets/icon.png">
+  <link data-trunk rel="copy-file" href="../assets/icon-192.png">
+  <link rel="apple-touch-icon" href="icon.png">
+  <link data-trunk rel="copy-file" href="manifest.webmanifest">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link data-trunk rel="copy-file" href="service-worker.js">
+  <link data-trunk rel="rust" href="../Cargo.toml" data-bin="agent-web" data-cargo-no-default-features data-cargo-features="web" data-wasm-opt="z">
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; color-scheme: light dark; background: #111315; }
+    /* iOS can show the page background behind the status bar, so match the title bar. */
+    @media (prefers-color-scheme: light) { html, body { background: #ecece8; } }
+    noscript { display: block; padding: 1rem; }
+    /* iOS colors the status bar from a fixed element at the top, instead of blurring the page
+       under it, if that element is at least 6px high and 80% wide. It matches the title bar. */
+    #status-bar-background { position: fixed; top: 0; left: 0; right: 0; height: 6px; z-index: 99; pointer-events: none; background: #111315; }
+    @media (prefers-color-scheme: light) { #status-bar-background { background: #ecece8; } }
+    /* Wider layouts draw a gradient title bar, and only phones have this blur. */
+    @media (min-width: 768px) { #status-bar-background { display: none; } }
+    #loading { position: fixed; inset: 0; z-index: 100; display: grid; place-content: center; padding: 24px; background: #17191c; color: #e8e6e1; font: 16px system-ui, sans-serif; }
+    #loading[hidden] { display: none; }
+    #loading p { max-width: 32em; line-height: 1.5; overflow-wrap: anywhere; }
+    #loading-status { color: #b0b4ba; }
+    #loading-progress { width: 100%; max-width: 24em; accent-color: #e8a33d; }
+    #reload { justify-self: start; padding: 8px 16px; font: inherit; }
+    /* A native form, because iOS can't paste into text drawn on the app's canvas. */
+    #pairing { position: fixed; inset: 0; z-index: 101; display: grid; align-content: start; justify-content: center; gap: 12px; padding: max(48px, env(safe-area-inset-top)) 20px 20px; background: #17191c; color: #e8e6e1; font: 16px system-ui, sans-serif; }
+    #pairing[hidden] { display: none; }
+    #pairing p { max-width: 32em; margin: 0; line-height: 1.5; color: #b0b4ba; overflow-wrap: anywhere; }
+    #pairing-link { box-sizing: border-box; width: min(32em, calc(100vw - 40px)); height: 8em; padding: 10px; font: 16px ui-monospace, monospace; color: inherit; background: #23262a; border: 1px solid #3a3e44; border-radius: 10px; }
+    #pairing-actions { display: flex; gap: 12px; }
+    #pairing button { padding: 10px 18px; font: inherit; border-radius: 10px; border: 0; }
+    #pairing-connect { background: #e8a33d; color: #17191c; }
+    #pairing-error { color: #f08a7e !important; }
+  </style>
+  <script>
+    const failed = (message) => {
+      const panel = document.getElementById('loading');
+      if (!panel) return;
+      panel.hidden = false;
+      document.getElementById('loading-title').textContent = 'Unable to start Agent';
+      document.getElementById('loading-status').textContent = message;
+      document.getElementById('loading-progress').hidden = true;
+      document.getElementById('reload').hidden = false;
+    };
+    const startupTimeout = setTimeout(() => failed('The app could not finish loading. Check your connection and reload.'), 60000);
+    window.addEventListener('agent-ready', () => {
+      clearTimeout(startupTimeout);
+      document.getElementById('loading').hidden = true;
+    });
+    window.addEventListener('agent-error', (event) => failed(event.detail));
+    window.addEventListener('error', (event) => failed(event.message || 'The app could not load. Check your VPN connection and reload.'));
+    window.addEventListener('unhandledrejection', (event) => failed(event.reason?.message || 'The app could not start. Reload to try again.'));
+    document.addEventListener('webglcontextlost', () => failed('The browser stopped displaying the app. Reload to reconnect using your saved pairing.'), true);
+    window.addEventListener('agent-pairing', (event) => {
+      document.getElementById('pairing-error').textContent = event.detail;
+      document.getElementById('pairing').hidden = false;
+    });
+    // A home-screen app resumes its old page, so load a newer build the daemon now serves.
+    document.addEventListener('visibilitychange', async () => {
+      if (document.visibilityState !== 'visible') return;
+      const current = document.querySelector('link[href$=".wasm"]')?.getAttribute('href');
+      try {
+        const latest = (await (await fetch('/', { cache: 'no-store' })).text()).match(/\/agent-web-[\w-]+\.wasm/)?.[0];
+        if (current && latest && current !== latest) location.reload();
+      } catch {}
+    });
+    window.addEventListener('agent-paired', () => { document.getElementById('pairing').hidden = true; });
+    // The app imports a #pair= fragment at startup, so reloading with it pairs the device.
+    const pair = () => {
+      const code = document.getElementById('pairing-link').value.split('#pair=')[1]?.trim();
+      if (!code) {
+        document.getElementById('pairing-error').textContent = 'Paste the complete link that agent pair printed.';
+        return;
+      }
+      location.hash = 'pair=' + code;
+      location.reload();
+    };
+    window.addEventListener('agent-ready', () => {
+      if (window.isSecureContext && 'serviceWorker' in navigator) {
+        const wasm = document.querySelector('link[as="fetch"][href$=".wasm"]');
+        const build = wasm ? new URL(wasm.href).pathname : 'app';
+        navigator.serviceWorker.register(`service-worker.js?build=${encodeURIComponent(build)}`, { updateViaCache: 'none' })
+          .catch((error) => console.warn('Offline app registration failed:', error));
+      }
+    }, { once: true });
+  </script>
+</head>
+<body>
+  <div id="status-bar-background"></div>
+  <div id="loading" role="status" aria-live="polite">
+    <strong id="loading-title">Opening Agent</strong>
+    <p id="loading-status">Downloading the app. Keep this tab open and your VPN connected.</p>
+    <progress id="loading-progress" aria-label="Loading Agent"></progress>
+    <button id="reload" hidden onclick="location.reload()">Reload</button>
+  </div>
+  <form id="pairing" hidden onsubmit="event.preventDefault(); pair()">
+    <strong>Pair this device</strong>
+    <p>Run agent pair on the agent's computer, then paste the link it prints. Connect to the VPN first.</p>
+    <textarea id="pairing-link" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="http://…/#pair=…"></textarea>
+    <p id="pairing-error" role="alert"></p>
+    <div id="pairing-actions">
+      <button id="pairing-connect" type="submit">Connect</button>
+      <button type="button" onclick="location.reload()">Retry</button>
+    </div>
+  </form>
+  <noscript>This app needs JavaScript to load its WebAssembly frontend.</noscript>
+</body>
+</html>

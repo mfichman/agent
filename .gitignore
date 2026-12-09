@@ -1,0 +1,10 @@
+/target/
+/data/
+*.sqlite*
+*.key
+*.pem
+client*.toml
+*.client.toml
+*-client.toml
+/ios/*.xcodeproj/
+

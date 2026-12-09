@@ -1,0 +1,39 @@
+name: Check
+on: [push, pull_request]
+jobs:
+  native:
+    needs: web
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: browser-bundle
+          path: target/web-dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100"
+          components: rustfmt, clippy
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libasound2-dev
+      - run: cargo fmt --check
+      - run: cargo test --locked --no-default-features --features host
+      - run: cargo test --locked --test standalone
+      - run: cargo check --locked --no-default-features --features ui
+      - run: cargo clippy --locked --all-targets -- -D warnings
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-08 --profile minimal --target wasm32-unknown-unknown
+      - run: cargo +nightly-2026-12-08 check --locked --target wasm32-unknown-unknown --no-default-features --features web --bin agent-web
+      - run: cargo +nightly-2026-12-08 install --locked trunk
+      - run: rustup run nightly-2026-12-08 trunk build --release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser-bundle
+          path: target/web-dist
+          if-no-files-found: error

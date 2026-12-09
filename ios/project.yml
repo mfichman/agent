@@ -1,0 +1,24 @@
+name: Agent
+options:
+  bundleIdPrefix: personal.agent
+settings:
+  ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  Agent:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources: []
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Agent
+        UILaunchScreen: {}
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSLocalNetworkUsageDescription: Connect to your own agent daemon.
+        CADisableMinimumFrameDurationOnPhone: true
+    postCompileScripts:
+      - script: 'bash "$SRCROOT/build.sh"'
+        basedOnDependencyAnalysis: false
+

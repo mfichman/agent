@@ -1,0 +1,13 @@
+[build]
+target = "web/index.html"
+dist = "target/web-dist"
+locked = true
+release = true
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+
+[watch]
+watch = ["src", "web", "assets", "Cargo.toml"]
+ignore = ["target"]
