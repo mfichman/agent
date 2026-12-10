@@ -455,3 +455,24 @@ fn learned_approvals_skip_prompts_and_denials_are_not_learned() -> Result<()> {
     })?;
     Ok(())
 }
+
+#[test]
+fn process_cancellation_stops_a_running_child() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(windows)]
+    let (program, args) =
+        ("powershell", vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Seconds 30".into()]);
+    #[cfg(not(windows))]
+    let (program, args) = ("sh", vec!["-c".into(), "sleep 30".into()]);
+    let token = std::sync::Arc::new(CancelToken::new());
+    let root = dir.path().to_path_buf();
+    let cancelling = std::sync::Arc::clone(&token);
+    let running = std::thread::spawn(move || process::run(&root, program, &args, 60, &cancelling));
+    std::thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    token.cancel();
+    let result: Value = serde_json::from_str(&running.join().unwrap()?)?;
+    assert_eq!(result["stopped"], true);
+    assert!(start.elapsed() < Duration::from_secs(10), "cancel did not stop the child promptly");
+    Ok(())
+}
