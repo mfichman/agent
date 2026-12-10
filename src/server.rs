@@ -66,7 +66,7 @@ pub struct Config {
 
 impl Config {
     pub fn load(directory: &Path) -> Result<Self> {
-        let config: Self = toml::from_str(&fs::read_to_string(directory.join("config.toml"))?)?;
+        let mut config: Self = toml::from_str(&fs::read_to_string(directory.join("config.toml"))?)?;
         if config.models.is_empty()
             || config.max_steps == 0
             || config.max_output_tokens == 0
@@ -79,11 +79,19 @@ impl Config {
         }
         let mut names = std::collections::HashSet::new();
         for model in &config.models {
-            if model.name.is_empty() || !names.insert(&model.name) {
+            if model.name.is_empty() || !names.insert(model.name.clone()) {
                 bail!("Model names must be nonempty and unique");
             }
         }
-        if let Some(name) = config.fallback.iter().find(|name| !names.contains(name)) {
+        // New bundled providers must also be available in Settings for existing installations.
+        let providers: HashSet<_> = config.models.iter().map(|m| m.key_env.clone()).collect();
+        let defaults: Self = toml::from_str(include_str!("../config.example.toml"))?;
+        for model in defaults.models {
+            if !providers.contains(&model.key_env) && names.insert(model.name.clone()) {
+                config.models.push(model);
+            }
+        }
+        if let Some(name) = config.fallback.iter().find(|name| !names.contains(*name)) {
             bail!("Fallback names unknown model profile {name}");
         }
         Ok(config)
@@ -920,7 +928,20 @@ mod tests {
         let project = tempfile::tempdir()?;
         init(dir.path())?;
         let config = Config::load(dir.path())?;
-        for name in ["sol", "astra", "fable", "opus", "carbon", "deepseek", "kimi", "glm", "mistral"] {
+        for name in [
+            "sol",
+            "astra",
+            "fable",
+            "opus",
+            "carbon",
+            "deepseek",
+            "kimi",
+            "glm",
+            "mistral",
+            "muse",
+            "muse-spark",
+            "muse-ember",
+        ] {
             assert!(config.models.iter().any(|model| model.name == name), "Missing profile {name}");
         }
         let server = Server::new(dir.path().into(), config)?;
@@ -957,6 +978,35 @@ mod tests {
         )?;
         assert_eq!(store.thread(id)?.unpriced_calls, 1);
         assert_eq!(store.view(id)?.usage.unpriced_calls, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_configs_gain_new_providers_without_losing_custom_profiles_or_rewriting_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        init(dir.path())?;
+        let mut config = Config::load(dir.path())?;
+        config.models.retain(|m| m.key_env != "META_API_KEY");
+        config.fallback.retain(|name| !name.starts_with("muse"));
+        config.models[0].name = "muse".into();
+        config.models[0].label = "My custom profile".into();
+        config.fallback.retain(|name| name != "sol");
+        let original = toml::to_string(&config)?;
+        fs::write(dir.path().join("config.toml"), &original)?;
+        let config = Config::load(dir.path())?;
+        assert_eq!(fs::read_to_string(dir.path().join("config.toml"))?, original);
+        assert_eq!(config.models.iter().filter(|m| m.name == "muse").count(), 1);
+        assert_eq!(config.models[0].label, "My custom profile");
+        assert_eq!(config.models.iter().filter(|m| m.key_env == "META_API_KEY").count(), 2);
+        let store = Store::open(dir.path())?;
+        store.set_api_key("META_API_KEY", "meta-fixture-key")?;
+        let server = Server::new(dir.path().into(), config)?;
+        let Response::Overview(overview) = server.handle(Request::List)? else {
+            bail!("Expected overview");
+        };
+        assert!(overview.providers.iter().any(|p| p.name == "Meta" && p.source == "saved"));
+        assert!(overview.models.iter().any(|m| m.name == "muse-spark"));
+        assert!(overview.models.iter().any(|m| m.name == "muse-ember"));
         Ok(())
     }
 

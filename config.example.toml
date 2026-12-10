@@ -16,7 +16,7 @@ run_budget_nanousd = 5_000_000_000
 
 # When a chat's provider runs out of credits, the chat moves to the next model in this list that
 # comes from a provider with a key and credit. Best first; edit it to taste.
-fallback = ["fable", "astra", "opus", "carbon", "sol", "neon", "sonnet", "deepseek-pro", "glm", "mistral", "hydrogen", "haiku", "deepseek"]
+fallback = ["fable", "astra", "opus", "muse", "carbon", "sol", "neon", "sonnet", "muse-spark", "deepseek-pro", "glm", "mistral", "hydrogen", "haiku", "deepseek", "muse-ember"]
 
 # Optional native HTTPS/WSS listener. Paths are relative to this config.
 # [https]
@@ -37,6 +37,7 @@ fallback = ["fable", "astra", "opus", "carbon", "sol", "neon", "sonnet", "deepse
 # https://platform.kimi.ai/docs/pricing/chat
 # https://docs.z.ai/guides/overview/pricing
 # https://docs.mistral.ai/models/mistral-large-4-0
+# https://dev.meta.ai/docs/pricing-rate-limits (Meta rates checked 2026-12-09)
 
 [[models]]
 name = "sol"
@@ -198,6 +199,34 @@ model = "mistral-large-4-0"
 key_env = "MISTRAL_API_KEY"
 output_limit_key = "max_tokens"
 rates = { input = 700000, cached = 70000, written = 700000, output = 2100000 }
+
+[[models]]
+name = "muse"
+label = "Meta / Muse Wonder 1.0"
+api = "responses"
+endpoint = "https://api.meta.ai/v1/responses"
+model = "muse-wonder-1.0"
+key_env = "META_API_KEY"
+rates = { input = 4000000, cached = 200000, written = 4000000, output = 20000000 }
+
+[[models]]
+name = "muse-spark"
+label = "Meta / Muse Spark 1.3"
+api = "responses"
+endpoint = "https://api.meta.ai/v1/responses"
+model = "muse-spark-1.3"
+key_env = "META_API_KEY"
+rates = { input = 1250000, cached = 150000, written = 1250000, output = 4250000 }
+
+[[models]]
+name = "muse-ember"
+label = "Meta / Muse Ember 1.1"
+api = "responses"
+endpoint = "https://api.meta.ai/v1/responses"
+model = "muse-ember-1.1"
+key_env = "META_API_KEY"
+max_output_tokens = 524288
+rates = { input = 70000, cached = 2000, written = 70000, output = 350000 }
 
 # Other tool-calling models can use these same adapters. For OpenRouter or local
 # OpenAI-compatible servers, configure api="openai", the full endpoint, any model

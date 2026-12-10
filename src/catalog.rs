@@ -4,7 +4,7 @@ use reqwest::{blocking::Client, Url};
 use serde_json::Value;
 use std::{collections::HashSet, io::Read, time::Duration};
 
-const PROVIDERS: [(&str, &str); 7] = [
+const PROVIDERS: [(&str, &str); 8] = [
     ("openai", "sol"),
     ("anthropic", "opus"),
     ("google", "carbon"),
@@ -12,6 +12,7 @@ const PROVIDERS: [(&str, &str); 7] = [
     ("moonshotai", "kimi"),
     ("zai", "glm"),
     ("mistral", "mistral"),
+    ("meta", "muse"),
 ];
 
 pub fn merge(configured: &[Model], cached: Vec<Model>) -> Vec<Model> {
@@ -250,6 +251,7 @@ fn tool_model(entry: &Value, meta: &Value, id: &str) -> bool {
         "whisper",
         "-live",
         "ocr",
+        "sam-",
     ]
     .iter()
     .any(|kind| id.contains(kind))
@@ -281,6 +283,51 @@ mod tests {
     };
     use serde_json::json;
     use std::{io::Write, net::TcpListener};
+
+    #[test]
+    fn meta_discovery_keeps_tool_models_and_their_own_limits_prices_and_reasoning() -> Result<()> {
+        let config: Config = toml::from_str(include_str!("../config.example.toml"))?;
+        let seed = config.models.iter().find(|m| m.name == "muse").unwrap();
+        assert!(PROVIDERS.contains(&("meta", "muse")));
+        let mut models = config.models.clone();
+        let listed = [
+            "muse-wonder-1.0",
+            "muse-spark-1.3",
+            "muse-spark-1.2",
+            "muse-spark-1.1",
+            "muse-spark-1.3-contributor",
+            "muse-ember-1.0",
+            "muse-ember-1.1",
+            "muse-future",
+            "muse-image-1.0",
+            "muse-voice-transcribe-1.0",
+            "sam-3.1",
+        ]
+        .map(|id| json!({"id":id,"object":"model","owned_by":"meta"}));
+        let metadata = json!({"muse-ember-1.0":{"tool_call":true,"limit":{"output":524288},
+        "cost":{"input":0.1,"output":0.5,"cache_read":0.004,"tiers":[
+            {"input":0.3,"output":1.5,"cache_read":0.012,"tier":{"type":"context","size":200000}}
+        ]}}});
+        update(&mut models, &config.models, "meta", seed, &listed, &metadata);
+        assert_eq!(models.len(), config.models.len() + 5);
+        let model = |name: &str| models.iter().find(|m| m.name == name).unwrap();
+        assert_eq!(model("muse").model, "muse-wonder-1.0");
+        assert_eq!(model("muse").native_level("max").as_deref(), Some("max"));
+        for id in ["muse-spark-1.2", "muse-spark-1.1", "muse-spark-1.3-contributor"] {
+            let discovered = model(&format!("meta/{id}"));
+            assert_eq!(discovered.endpoint, seed.endpoint);
+            assert_eq!(discovered.key_env, "META_API_KEY");
+            assert_eq!(discovered.native_level("max").as_deref(), Some("xhigh"));
+            assert!(discovered.rates.is_none());
+        }
+        let ember = model("meta/muse-ember-1.0");
+        assert_eq!(ember.rates.as_ref().unwrap().input, 100_000);
+        assert_eq!(ember.long_context.as_ref().unwrap().threshold, 200_000);
+        assert_eq!(ember.max_output_tokens, Some(524288));
+        assert_eq!(ember.native_level("max").as_deref(), Some("max"));
+        assert!(model("meta/muse-future").info().label.contains("price unknown"));
+        Ok(())
+    }
 
     #[test]
     fn new_models_are_selectable_over_websocket_and_survive_restarting_without_config_edits() -> Result<()> {

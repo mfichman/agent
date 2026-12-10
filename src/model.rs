@@ -111,6 +111,13 @@ impl Model {
                 return None
             }
             Api::Anthropic => "max",
+            Api::Responses
+                if self.model.starts_with("muse-wonder-")
+                    || self.model.starts_with("muse-ember-")
+                    || self.model == "muse-spark-1.3" =>
+            {
+                "max"
+            }
             Api::Responses => "xhigh",
             Api::Gemini => "high",
             // Chat-completion servers mostly lack a reasoning control; profiles opt in with `thinking`.

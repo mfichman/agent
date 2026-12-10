@@ -18,7 +18,7 @@ use std::{
 
 #[test]
 fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Result<()> {
-    for api in [Api::Responses, Api::Gemini] {
+    for (api, meta) in [(Api::Responses, false), (Api::Gemini, false), (Api::Responses, true)] {
         let gemini = matches!(api, Api::Gemini);
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let endpoint = format!("http://{}/inference", listener.local_addr()?);
@@ -33,6 +33,9 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
                     header.push(byte[0]);
                 }
                 let header = String::from_utf8(header)?;
+                if meta {
+                    assert!(header.to_lowercase().contains("authorization: bearer meta-fixture-key"));
+                }
                 let size: usize = header
                     .lines()
                     .find_map(|line| {
@@ -45,6 +48,11 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
                 let request: Value = serde_json::from_slice(&bytes)?;
                 assert_eq!(request["store"], false);
                 assert_eq!(request["tools"][0]["type"], "function");
+                if meta {
+                    assert_eq!(request["model"], "muse-wonder-1.0");
+                    assert_eq!(request["reasoning"], json!({"effort":"low","summary":"auto"}));
+                    assert_eq!(request["include"], json!(["reasoning.encrypted_content"]));
+                }
                 if step == 1 {
                     let input = request["input"].as_array().unwrap();
                     assert!(input
@@ -87,7 +95,7 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
                 } else {
                     let output = if step == 0 {
                         json!([
-                            {"type":"reasoning","encrypted_content":"preserve-me"},
+                            {"type":"reasoning","summary":[],"encrypted_content":"preserve-me"},
                             {"type":"function_call","call_id":"call","name":"memory_sql","arguments":arguments.to_string()},
                             {"type":"function_call","call_id":"image","name":"view_image","arguments":"{\"path\":\"pixel.png\"}"}
                         ])
@@ -110,7 +118,7 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
         // The fixture scripts acting calls only, so the harness's thinking passes are skipped.
         store.set_effort(id, "low")?;
         store.start(id, "Remember a note")?;
-        let model = Model {
+        let mut model = Model {
             name: "fixture".into(),
             label: String::new(),
             api,
@@ -126,6 +134,11 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
             thinking: None,
             options: Default::default(),
         };
+        if meta {
+            let config: ::agent::server::Config = toml::from_str(include_str!("../config.example.toml"))?;
+            let profile = config.models.into_iter().find(|m| m.name == "muse").unwrap();
+            model = Model { endpoint: model.endpoint, key: Some("meta-fixture-key".into()), ..profile };
+        }
         let provider = HttpModel {
             model: model.clone(),
             max_output: 1000,
@@ -151,7 +164,7 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
         let view = store.view(id)?;
         assert_eq!(view.usage.output, 40);
         assert_eq!(view.usage.reasoning, 20);
-        assert_eq!(view.usage.cost_nanousd, 800_000);
+        assert_eq!(view.usage.cost_nanousd, if meta { 1_600_000 } else { 800_000 });
         assert_eq!(view.messages.last().unwrap().text, "Done");
         let image_result = view.messages.iter().find(|m| m.call_id.as_deref() == Some("image")).unwrap();
         assert!(image_result.text.contains("pixel.png"));
