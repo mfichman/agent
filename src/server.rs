@@ -404,14 +404,10 @@ impl Server {
             println!("Listening on https://{}/ (RPC at /rpc)", listener.local_addr()?);
         }
         ready()?;
-        let weak = Arc::downgrade(&self);
-        std::thread::spawn(move || {
-            while let Some(server) = weak.upgrade() {
-                server.settings.discover(&server.store);
-                drop(server);
-                std::thread::sleep(Duration::from_secs(3600));
-            }
-        });
+        // One discovery at startup (the cache loaded in `new` serves until it
+        // lands); after that, discovery runs only when a key is saved.
+        let server = self.clone();
+        std::thread::spawn(move || server.settings.discover(&server.store));
         let active = Arc::new(AtomicUsize::new(0));
         let (done, results) = mpsc::channel();
         for listener in listeners {
