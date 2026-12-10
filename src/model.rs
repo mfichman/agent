@@ -75,7 +75,6 @@ pub struct LongContext {
 impl Model {
     pub fn provider(&self) -> &'static ProviderConfig {
         PROVIDERS.iter().find(|p| p.id == self.provider).expect("Model has a known provider")
-
     }
 
     pub fn rates_for(&self, usage: &Usage) -> Option<&Rates> {

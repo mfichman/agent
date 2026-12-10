@@ -84,8 +84,16 @@ impl Fake {
                     Project { id: 2, name: "website".into(), path: "D:/Code/Website".into() },
                 ],
                 threads: vec![
-                    thread(1, "Agent-owned memory", if running { ThreadState::Running } else { ThreadState::Idle }),
-                    thread(2, "Automatic model discovery", if unread { ThreadState::Running } else { ThreadState::Idle }),
+                    thread(
+                        1,
+                        "Agent-owned memory",
+                        if running { ThreadState::Running } else { ThreadState::Idle },
+                    ),
+                    thread(
+                        2,
+                        "Automatic model discovery",
+                        if unread { ThreadState::Running } else { ThreadState::Idle },
+                    ),
                     thread(3, "Native iOS client", ThreadState::Idle),
                     thread(4, "Why does the TLS handshake fail on Linux?", ThreadState::Idle),
                     thread(5, "Move the blog to static pages", ThreadState::Idle),
@@ -133,7 +141,12 @@ impl Agent for Fake {
                 Response::Ok
             }
             Request::DeleteProject { project } => {
-                if self.overview.threads.iter().any(|t| t.project == *project && t.state == ThreadState::Running) {
+                if self
+                    .overview
+                    .threads
+                    .iter()
+                    .any(|t| t.project == *project && t.state == ThreadState::Running)
+                {
                     return Ok(Response::Error("Stop the running chat before deleting this project".into()));
                 }
                 self.overview.projects.retain(|p| p.id != *project);
@@ -223,7 +236,8 @@ impl Agent for Fake {
             Request::SetKey { key_env, key } => {
                 for provider in &mut self.overview.providers {
                     if provider.key_env == *key_env {
-                        provider.source = if key.is_empty() { ProviderSource::None } else { ProviderSource::Saved };
+                        provider.source =
+                            if key.is_empty() { ProviderSource::None } else { ProviderSource::Saved };
                     }
                 }
                 Response::Ok
@@ -307,4 +321,3 @@ fn main() -> Result<()> {
         Ok(Box::new(Prompting(Fake::new(&mode), request)))
     })
 }
-

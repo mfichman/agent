@@ -80,4 +80,3 @@ pub(super) fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
         theme.radius = px(8.);
     });
 }
-

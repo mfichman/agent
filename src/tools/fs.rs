@@ -1,5 +1,5 @@
 //! Filesystem tools: read_file, list_files/search, and edit_file.
-use super::{clip, Tools, ToolOutput, max_bytes, text};
+use super::{clip, max_bytes, text, ToolOutput, Tools};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{
@@ -27,8 +27,7 @@ impl Tools<'_> {
             bail!("File exceeds 2 MiB; use search or run");
         }
         let content = std::str::from_utf8(&bytes).context("File is not valid UTF-8")?;
-        let start =
-            usize::try_from(a["start_line"].as_u64().unwrap_or(1).max(1)).unwrap_or(usize::MAX);
+        let start = usize::try_from(a["start_line"].as_u64().unwrap_or(1).max(1)).unwrap_or(usize::MAX);
         let count = a["line_count"].as_u64().unwrap_or(200).min(500) as usize;
         let text = numbered_file_page(content, start, count, budget)?;
         Ok(ToolOutput { text, image: None, attachment: None })
@@ -36,14 +35,11 @@ impl Tools<'_> {
 
     pub(super) fn list_or_search(&self, search: bool, a: &Value) -> Result<String> {
         let root = self.path(a["path"].as_str().unwrap_or("."), false)?;
-        let pattern =
-            if search { Some(regex::Regex::new(text(a, "pattern")?)?) } else { None };
+        let pattern = if search { Some(regex::Regex::new(text(a, "pattern")?)?) } else { None };
         let mut output = String::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         for entry in ignore::WalkBuilder::new(root).follow_links(false).build() {
-            if output.len() > 24 * 1024
-                || Instant::now() > deadline
-                || self.cancelled.load(Ordering::Relaxed)
+            if output.len() > 24 * 1024 || Instant::now() > deadline || self.cancelled.load(Ordering::Relaxed)
             {
                 output.push_str("\n[truncated]");
                 break;

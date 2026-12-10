@@ -1,8 +1,8 @@
 //! Async browser transport for the same GPUI workbench; never blocks the JS event loop.
 use super::{run_workbench, Action, Event, Incoming};
 use crate::{
-    session::{apply_reply, client_queries, overview, refresh_requests, ClientPoller},
     protocol::*,
+    session::{apply_reply, client_queries, overview, refresh_requests, ClientPoller},
     wire::{self, Identity, MAX_MESSAGE},
 };
 use anyhow::{anyhow, bail, Context, Result};

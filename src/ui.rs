@@ -1,8 +1,8 @@
 //! The desktop and browser workbench, built with GPUI (Zed's UI framework) and gpui-component.
 //!
 use crate::{
-    session::{Action, Event, Incoming},
     protocol::*,
+    session::{Action, Event, Incoming},
 };
 use futures::{channel::mpsc::UnboundedReceiver, StreamExt};
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,14 +24,14 @@ mod state;
 mod transcript;
 
 use state::{
-    active_project, completed_tool_groups, cost, effort_label, grouped, project_chat, DeleteTarget, ThreadActivity,
-    ThreadDot,
+    active_project, completed_tool_groups, cost, effort_label, grouped, project_chat, DeleteTarget,
+    ThreadActivity, ThreadDot,
 };
 
 use gpui::{
-    canvas, div, linear_color_stop, linear_gradient, outline, point, prelude::*, px, relative, size,
-    Anchor, Animation, AnimationExt, App, Axis, Bounds, ClickEvent, ContentMask, Context, Corners,
-    DragMoveEvent, Entity, Hsla, Pixels, ScrollHandle, SharedString, Subscription, Window, WindowOptions,
+    canvas, div, linear_color_stop, linear_gradient, outline, point, prelude::*, px, relative, size, Anchor,
+    Animation, AnimationExt, App, Axis, Bounds, ClickEvent, ContentMask, Context, Corners, DragMoveEvent,
+    Entity, Hsla, Pixels, ScrollHandle, SharedString, Subscription, Window, WindowOptions,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{TitlebarOptions, WindowBounds};

@@ -1,7 +1,7 @@
 use super::{reply, request, Identity, MAX_MESSAGE};
 use crate::{
-    session::Agent,
     protocol::{Request, Response},
+    session::Agent,
 };
 use anyhow::{bail, Context, Result};
 use std::{

@@ -2,7 +2,11 @@
 
 use super::{Config, Settings};
 use crate::agent::{self, RunContext, RunLimits};
-use crate::{lock, model::Model, protocol::{Effort, Thread}};
+use crate::{
+    lock,
+    model::Model,
+    protocol::{Effort, Thread},
+};
 use anyhow::{bail, Context, Result};
 use std::{
     collections::HashMap,

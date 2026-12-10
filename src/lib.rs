@@ -1,5 +1,5 @@
-pub mod session;
 pub mod protocol;
+pub mod session;
 pub mod wire;
 
 #[cfg(feature = "host")]

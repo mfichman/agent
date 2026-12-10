@@ -43,7 +43,13 @@ fn scrub_child_env(command: &mut Command) {
     }
 }
 
-pub(super) fn run(root: &Path, program: &str, args: &[String], timeout: u64, cancelled: &AtomicBool) -> Result<String> {
+pub(super) fn run(
+    root: &Path,
+    program: &str,
+    args: &[String],
+    timeout: u64,
+    cancelled: &AtomicBool,
+) -> Result<String> {
     let mut command = Command::new(program);
     scrub_child_env(&mut command);
     command.args(args).current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());

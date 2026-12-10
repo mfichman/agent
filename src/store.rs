@@ -82,7 +82,6 @@ impl Store {
         let bodies =
             statement.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(bodies)
-
     }
 
     pub fn api_keys(&self) -> Result<std::collections::BTreeMap<String, String>> {

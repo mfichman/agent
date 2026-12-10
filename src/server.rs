@@ -146,8 +146,12 @@ impl Server {
                 Some("Daemon restarted during this run. Check the workspace before continuing."),
             )?;
         }
-        let models =
-            store.cached_model_bodies()?.iter().filter_map(|b| serde_json::from_str::<Model>(b).ok()).filter(|m| PROVIDERS.iter().any(|p| p.id == m.provider)).collect();
+        let models = store
+            .cached_model_bodies()?
+            .iter()
+            .filter_map(|b| serde_json::from_str::<Model>(b).ok())
+            .filter(|m| PROVIDERS.iter().any(|p| p.id == m.provider))
+            .collect();
         let settings = Arc::new(Settings::new(models, store.api_keys()?));
         let store = Arc::new(Mutex::new(store));
         let clients = Arc::new(ConnectedClients::default());

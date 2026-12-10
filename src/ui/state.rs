@@ -147,7 +147,8 @@ impl DeleteTarget {
                 Some(("Delete project?", text))
             }
             Self::Thread(id) => {
-                let thread = overview.threads.iter().find(|t| t.id == id && t.state != ThreadState::Running)?;
+                let thread =
+                    overview.threads.iter().find(|t| t.id == id && t.state != ThreadState::Running)?;
                 let text =
                     format!("Delete “{}” and its conversation history? This can’t be undone.", thread.title);
                 Some(("Delete thread?", text))

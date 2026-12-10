@@ -1,8 +1,7 @@
 use ::agent::{
-    session::Agent,
     protocol::{Effort, Request, Response},
-
     server::{self, Config, Server},
+    session::Agent,
     store::Store,
     wire::{Identity, RemoteAgent},
 };

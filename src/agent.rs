@@ -6,7 +6,6 @@ use crate::{
     model::{Completion, Model, ModelProvider, ProviderError},
     protocol::{Message, Role, RunCommand},
     store::{SqliteMemory, Store},
-
     tools::{SpawnThread, Tools},
 };
 use anyhow::{bail, Result};
@@ -69,7 +68,6 @@ impl Caller<'_> {
     /// Restore the model review (and remove this) to re-enable prompts.
     fn review_run(&mut self, _request: Option<&str>, _command: &RunCommand) -> Result<bool> {
         Ok(true)
-
     }
 
     /// Calls the model, retrying rate limits and server errors twice.

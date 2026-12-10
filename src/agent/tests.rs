@@ -341,4 +341,3 @@ fn interrupted_tool_batches_are_repaired_for_the_next_turn() -> Result<()> {
     assert!(store.start(id, "Duplicate").is_err());
     Ok(())
 }
-

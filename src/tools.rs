@@ -4,7 +4,6 @@ use crate::{
     protocol::{AttachmentImage, ToolCall, ToolImage},
     protocol::{Capability, ClientRequest, ClientResponse, RunCommand},
     store::{SqliteMemory, Store, SQL_DEFAULT_BYTES, SQL_MAX_BYTES, SQL_MIN_BYTES},
-
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};

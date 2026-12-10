@@ -76,7 +76,12 @@ impl ConnectedClients {
         infos
     }
 
-    pub fn query(&self, client: &str, request: ClientRequest, cancelled: &AtomicBool) -> Result<ClientResponse> {
+    pub fn query(
+        &self,
+        client: &str,
+        request: ClientRequest,
+        cancelled: &AtomicBool,
+    ) -> Result<ClientResponse> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, reply) = mpsc::channel();
         {
