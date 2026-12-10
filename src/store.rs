@@ -27,10 +27,10 @@ pub const SQL_DEFAULT_BYTES: usize = 8 * 1024;
 pub const SQL_MIN_BYTES: usize = 1024;
 pub const SQL_MAX_BYTES: usize = 32 * 1024;
 
-/// The daemon database plus the master key sealing saved secrets at rest.
-/// The key itself is stored in the `settings` table of this same database
-/// (row `secrets_key`); it never appears in any public view.
-pub struct Store(pub Connection, [u8; 32]);
+/// The daemon database. Saved API keys and device keys are stored as-is —
+/// deliberately unencrypted: anyone who can read this file can read them, and
+/// no public `app_` view exposes those tables.
+pub struct Store(pub Connection);
 
 /// Upgrades `db` to [`SCHEMA_VERSION`] in one transaction, or does nothing when current.
 ///
@@ -157,11 +157,8 @@ fn ensure_column(db: &Connection, table: &str, column: &str, ddl: &str) -> Resul
 }
 
 /// Hex-encodes the 32-byte secrets master key for its `settings` row.
-fn encode_key_hex(key: &[u8; 32]) -> String {
-    key.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// Decodes a [`encode_key_hex`] value back to the 32-byte master key.
+/// Decodes the hex master key an encrypted-revision database kept in its
+/// `settings` table. Only used by [`unseal_saved_secrets`] during migration.
 fn decode_key_hex(encoded: &str) -> Result<[u8; 32]> {
     let mut bytes = Vec::with_capacity(encoded.len() / 2);
     let mut at = 0;
@@ -174,6 +171,115 @@ fn decode_key_hex(encoded: &str) -> Result<[u8; 32]> {
     bytes.try_into().map_err(|_| anyhow::anyhow!("Stored secrets key must be 32 bytes"))
 }
 
+/// One-time migration for databases written by the short-lived encrypted
+/// revision: if a `secrets_key` settings row exists, decrypt every sealed
+/// API key and device PSK with it, rewrite them as plaintext, and drop the
+/// row (plus any leftover legacy `secrets.key` file). Runs in one transaction
+/// at open; a database without the row is untouched. The format below
+/// (`AGS1` magic, SHA-256 counter keystream, HMAC-SHA256 tag) mirrors the
+/// deleted `secrets` module exactly — it exists only to read those rows.
+fn unseal_saved_secrets(db: &Connection, directory: &Path) -> Result<()> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    fn subkey(master: &[u8; 32], label: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(master);
+        hasher.update(label);
+        hasher.finalize().into()
+    }
+    fn unseal(master: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>> {
+        const MAGIC: &[u8; 4] = b"AGS1";
+        if sealed.len() < 4 + 16 + 32 || &sealed[..4] != MAGIC {
+            bail!("Legacy sealed secret has an unrecognized format");
+        }
+        let (nonce, rest) = sealed[4..].split_at(16);
+        let (ciphertext, tag) = rest.split_at(rest.len() - 32);
+        // HMAC-SHA256 under the mac subkey, verified before decrypting.
+        let mac_key = subkey(master, b"agent-secrets-mac-v1");
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for (i, byte) in mac_key.iter().enumerate() {
+            ipad[i] ^= byte;
+            opad[i] ^= byte;
+        }
+        let mut inner = Sha256::new();
+        inner.update(ipad);
+        inner.update(MAGIC);
+        inner.update(nonce);
+        inner.update(ciphertext);
+        let inner_hash: [u8; 32] = inner.finalize().into();
+        let mut outer = Sha256::new();
+        outer.update(opad);
+        outer.update(inner_hash);
+        if outer.finalize().as_slice() != tag {
+            bail!("Legacy sealed secret failed authentication");
+        }
+        let enc_key = subkey(master, b"agent-secrets-enc-v1");
+        let mut plaintext = ciphertext.to_vec();
+        for (block_index, chunk) in plaintext.chunks_mut(32).enumerate() {
+            let mut hasher = Sha256::new();
+            hasher.update(enc_key);
+            hasher.update(nonce);
+            hasher.update((block_index as u64).to_be_bytes());
+            let block: [u8; 32] = hasher.finalize().into();
+            for (byte, key_byte) in chunk.iter_mut().zip(block.iter()) {
+                *byte ^= key_byte;
+            }
+        }
+        Ok(plaintext)
+    }
+
+    let encoded: Option<String> =
+        db.query_row("SELECT value FROM settings WHERE name='secrets_key'", [], |r| r.get(0)).optional()?;
+    let Some(encoded) = encoded else {
+        return Ok(());
+    };
+    let master = decode_key_hex(&encoded)?;
+    let tx = db.unchecked_transaction()?;
+    let mut statement = tx.prepare("SELECT env,value FROM api_keys")?;
+    let mut rows = statement.query([])?;
+    let mut api_keys = Vec::new();
+    while let Some(row) = rows.next()? {
+        let env: String = row.get(0)?;
+        let value: String = row.get(1)?;
+        if let Some(encoded) = value.strip_prefix("sealed:v1:") {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .context("Legacy sealed API key is not valid base64")?;
+            let plaintext =
+                String::from_utf8(unseal(&master, &bytes)?).context("Legacy sealed API key is not UTF-8")?;
+            api_keys.push((env, plaintext));
+        }
+    }
+    drop(rows);
+    drop(statement);
+    for (env, plaintext) in api_keys {
+        tx.execute("UPDATE api_keys SET value=?1 WHERE env=?2", params![plaintext, env])?;
+    }
+    let mut statement = tx.prepare("SELECT name,psk FROM paired_devices")?;
+    let mut rows = statement.query([])?;
+    let mut devices = Vec::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        let psk: Vec<u8> = row.get(1)?;
+        // Rows paired before sealing existed are already raw; only `AGS1` blobs unseal.
+        if psk.len() >= 4 && &psk[..4] == b"AGS1" {
+            devices.push((name, unseal(&master, &psk)?));
+        }
+    }
+    drop(rows);
+    drop(statement);
+    for (name, psk) in devices {
+        tx.execute("UPDATE paired_devices SET psk=?1 WHERE name=?2", params![psk, name])?;
+    }
+    tx.execute("DELETE FROM settings WHERE name='secrets_key'", [])?;
+    tx.commit()?;
+    // The encrypted revision's standalone key file is obsolete now.
+    let _ = std::fs::remove_file(directory.join("secrets.key"));
+    Ok(())
+}
+
 impl Store {
     pub fn open(directory: &Path) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
@@ -181,56 +287,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         migrate(&db)?;
-        let secrets_key = Self::secrets_key(&db, directory)?;
-        Ok(Self(db, secrets_key))
-    }
-
-    /// The master key sealing saved secrets, kept in this database's `settings`
-    /// table (hex under `secrets_key`) so `app.sqlite` stays a single file.
-    /// First use generates a random key — or adopts a legacy `secrets.key`
-    /// file's key, deleting the file, so values sealed by the previous
-    /// revision stay readable. A concurrent opener's key wins on conflict.
-    fn secrets_key(db: &Connection, directory: &Path) -> Result<[u8; 32]> {
-        let stored = |db: &Connection| -> Result<Option<[u8; 32]>> {
-            let encoded: Option<String> = db
-                .query_row("SELECT value FROM settings WHERE name='secrets_key'", [], |r| r.get(0))
-                .optional()?;
-            encoded.map(|encoded| decode_key_hex(&encoded)).transpose()
-        };
-        if let Some(key) = stored(db)? {
-            // A leftover legacy file is now redundant; remove it best-effort.
-            let _ = std::fs::remove_file(directory.join(crate::secrets::KEY_FILE_NAME));
-            return Ok(key);
-        }
-        let mut key = [0u8; 32];
-        let legacy = crate::secrets::existing_key_file(directory)?;
-        if let Some(legacy_key) = legacy {
-            key = legacy_key;
-        } else {
-            getrandom::fill(&mut key)?;
-        }
-        db.execute(
-            "INSERT INTO settings(name,value) VALUES ('secrets_key',?1) ON CONFLICT(name) DO NOTHING",
-            [encode_key_hex(&key)],
-        )?;
-        // Re-read: a concurrent opener may have inserted its own key first.
-        let key = stored(db)?.context("Secrets key vanished while opening the store")?;
-        if legacy.is_some() {
-            let _ = std::fs::remove_file(directory.join(crate::secrets::KEY_FILE_NAME));
-        }
-        Ok(key)
-    }
-
-    /// Seals bytes for storage (device PSKs). The paired device row format is
-    /// opaque outside this module; see [`Self::open_sealed_or_raw`].
-    pub(crate) fn seal_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        crate::secrets::seal(&self.1, plaintext)
-    }
-
-    /// Opens bytes sealed by [`Self::seal_bytes`], falling back to the raw bytes
-    /// for rows paired before sealing existed (they are resealed on next pairing).
-    pub(crate) fn open_sealed_or_raw(&self, stored: &[u8]) -> Vec<u8> {
-        crate::secrets::open(&self.1, stored).unwrap_or_else(|_| stored.to_vec())
+        unseal_saved_secrets(&db, directory)?;
+        Ok(Self(db))
     }
 
     pub fn cached_models(&self) -> Result<Vec<crate::model::Model>> {
@@ -241,8 +299,7 @@ impl Store {
             .collect()
     }
 
-    /// Keys saved from settings, unsealed. Legacy plaintext rows (saved before
-    /// sealing) are read as-is and resealed the next time they are saved.
+    /// Keys saved from settings, as stored (plaintext — see the `Store` doc).
     /// No public `app_` view exposes this table.
     pub fn api_keys(&self) -> Result<std::collections::BTreeMap<String, String>> {
         let mut statement = self.0.prepare("SELECT env,value FROM api_keys")?;
@@ -251,7 +308,6 @@ impl Store {
         while let Some(row) = rows.next()? {
             let env: String = row.get(0)?;
             let value: String = row.get(1)?;
-            let value = crate::secrets::open_text(&self.1, &value).unwrap_or(value);
             keys.insert(env, value);
         }
         Ok(keys)
@@ -278,10 +334,9 @@ impl Store {
         if value.trim().is_empty() {
             self.0.execute("DELETE FROM api_keys WHERE env=?1", [env])?;
         } else {
-            let sealed = crate::secrets::seal_text(&self.1, value.trim())?;
             self.0.execute(
                 "INSERT INTO api_keys(env,value) VALUES (?1,?2) ON CONFLICT(env) DO UPDATE SET value=excluded.value",
-                params![env, sealed],
+                params![env, value.trim()],
             )?;
         }
         Ok(())
@@ -795,11 +850,7 @@ impl Store {
             .0
             .query_row("SELECT psk FROM paired_devices WHERE id=?1", [id], |row| row.get(0))
             .optional()?;
-        key.map(|key| {
-            let key = self.open_sealed_or_raw(&key);
-            key.try_into().map_err(|_| anyhow::anyhow!("Invalid stored device key"))
-        })
-        .transpose()
+        key.map(|key| key.try_into().map_err(|_| anyhow::anyhow!("Invalid stored device key"))).transpose()
     }
 
     /// The device's name and its daemon-assigned role, from the pairing record.
@@ -1275,42 +1326,67 @@ mod tests {
     }
 
     #[test]
-    fn secrets_key_lives_in_the_database_and_legacy_key_files_are_migrated() -> Result<()> {
+    fn api_keys_are_stored_as_is_and_survive_reopen() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        // Fresh databases get a DB-held key; no key file is created.
         {
             let store = Store::open(dir.path())?;
-            store.set_api_key("EXAMPLE_API_KEY", "sk-dGood")?;
+            store.set_api_key("EXAMPLE_API_KEY", "sk-plainGood")?;
             let raw: String =
                 store
                     .0
                     .query_row("SELECT value FROM api_keys WHERE env='EXAMPLE_API_KEY'", [], |r| r.get(0))?;
-            assert!(raw.starts_with(crate::secrets::SEALED_TEXT_PREFIX), "key stored sealed: {raw}");
-            let settings_key: String =
-                store.0.query_row("SELECT value FROM settings WHERE name='secrets_key'", [], |r| r.get(0))?;
-            assert_eq!(settings_key.len(), 64, "master key is hex in settings");
+            assert_eq!(raw, "sk-plainGood", "keys are stored unencrypted");
+            assert!(
+                store.0.query_row("SELECT count(*) FROM settings WHERE name='secrets_key'", [], |r| r
+                    .get::<_, i64>(0))?
+                    == 0,
+                "no master key row is kept"
+            );
         }
-        assert!(!dir.path().join(crate::secrets::KEY_FILE_NAME).exists());
-        // The same key comes back on reopen, so saved keys survive restarts.
+        assert!(!dir.path().join("secrets.key").exists());
         let store = Store::open(dir.path())?;
-        assert_eq!(store.api_keys()?["EXAMPLE_API_KEY"], "sk-dGood");
-        drop(store);
+        assert_eq!(store.api_keys()?["EXAMPLE_API_KEY"], "sk-plainGood");
+        Ok(())
+    }
 
-        // A legacy secrets.key from the previous revision is adopted into the DB
-        // (values it sealed stay readable) and the file is removed.
-        let legacy_dir = tempfile::tempdir()?;
-        let legacy_key = [7u8; 32];
-        std::fs::write(legacy_dir.path().join(crate::secrets::KEY_FILE_NAME), legacy_key)?;
-        let sealed = crate::secrets::seal_text(&legacy_key, "sk-lGood")?;
+    #[test]
+    fn values_sealed_by_the_encrypted_revision_are_unsealed_on_open() -> Result<()> {
+        // Fixtures sealed with key [7u8; 32] under the deleted revision's format:
+        // "sk-legacyGood" as text, and bytes 1..=32 as a device PSK.
+        const SEALED_API_KEY: &str =
+            "sealed:v1:QUdTMQABAgMEBQYHCAkKCwwNDg+GiXxGokHXZcY/XusNFJJc9zBBkUnI90C8Y0NawiEibA2pUosCDkQkJ/aweU0=";
+        const SEALED_PSK_HEX: &str = "41475331101112131415161718191a1b1c1d1e1f5eec6f80f1b43d0da8db291dbf53b57270a2b90e6802d0902c0ed183a6abedb8b333f232547bb2c534e881150599e72d36fe2ceef23170fd6aa0dd52ff5727a1";
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("secrets.key"), [7u8; 32])?;
         {
-            let db = Connection::open(legacy_dir.path().join("app.sqlite"))?;
+            let db = Connection::open(dir.path().join("app.sqlite"))?;
             db.execute_batch("PRAGMA journal_mode=WAL;")?;
             migrate(&db)?;
-            db.execute("INSERT INTO api_keys(env,value) VALUES ('LEGACY_API_KEY',?1)", [sealed.clone()])?;
+            db.execute("INSERT INTO settings(name,value) VALUES ('secrets_key',?1)", ["07".repeat(32)])?;
+            db.execute("INSERT INTO api_keys(env,value) VALUES ('LEGACY_API_KEY',?1)", [SEALED_API_KEY])?;
+            let psk: Vec<u8> = (0..SEALED_PSK_HEX.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&SEALED_PSK_HEX[at..at + 2], 16).unwrap())
+                .collect();
+            db.execute(
+                "INSERT INTO paired_devices(name,id,psk) VALUES ('legacy-device','legacy-id',?1)",
+                [psk],
+            )?;
         }
-        let store = Store::open(legacy_dir.path())?;
-        assert_eq!(store.api_keys()?["LEGACY_API_KEY"], "sk-lGood");
-        assert!(!legacy_dir.path().join(crate::secrets::KEY_FILE_NAME).exists());
+        let store = Store::open(dir.path())?;
+        assert_eq!(store.api_keys()?["LEGACY_API_KEY"], "sk-legacyGood");
+        let raw: String =
+            store.0.query_row("SELECT value FROM api_keys WHERE env='LEGACY_API_KEY'", [], |r| r.get(0))?;
+        assert_eq!(raw, "sk-legacyGood", "migrated values are rewritten as plaintext");
+        let expected_psk: Vec<u8> = (1..=32u8).collect();
+        assert_eq!(store.device_key("legacy-id")?.unwrap().as_slice(), expected_psk.as_slice());
+        assert!(
+            store.0.query_row("SELECT count(*) FROM settings WHERE name='secrets_key'", [], |r| r
+                .get::<_, i64>(0))?
+                == 0,
+            "master key row removed after migration"
+        );
+        assert!(!dir.path().join("secrets.key").exists(), "legacy key file removed");
         Ok(())
     }
 

@@ -168,7 +168,6 @@ pub fn local_identity(directory: &Path, address: &str) -> Result<Identity> {
         .optional()?;
     if let Some((id, key)) = saved {
         let id = BASE64.decode(id)?.try_into().map_err(|_| anyhow::anyhow!("Invalid local device ID"))?;
-        let key = store.open_sealed_or_raw(&key);
         let key = key.try_into().map_err(|_| anyhow::anyhow!("Invalid local device key"))?;
         return Identity::new(address, &id, &key);
     }
@@ -177,10 +176,9 @@ pub fn local_identity(directory: &Path, address: &str) -> Result<Identity> {
     getrandom::fill(&mut id)?;
     getrandom::fill(&mut key)?;
     let identity = Identity::new(address, &id, &key)?;
-    let sealed_key = store.seal_bytes(&key)?;
     let inserted = store.0.execute(
         "INSERT INTO paired_devices(name,id,psk) VALUES ('local-desktop',?1,?2) ON CONFLICT(name) DO NOTHING",
-        rusqlite::params![wire::device_label(&id), sealed_key.as_slice()],
+        rusqlite::params![wire::device_label(&id), key.as_slice()],
     )?;
     if inserted != 0 {
         return Ok(identity);
@@ -248,7 +246,6 @@ pub fn pair(
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     }
     let mut store = Store::open(directory)?;
-    let sealed_key = store.seal_bytes(&key)?;
     let tx = store.0.transaction()?;
     let base = if output.is_some() { "desktop" } else { "browser" };
     let id = wire::device_label(&id);
@@ -261,7 +258,7 @@ pub fn pair(
         };
         let inserted = tx.execute(
             "INSERT INTO paired_devices(name,id,psk) VALUES (?1,?2,?3) ON CONFLICT(name) DO NOTHING",
-            rusqlite::params![candidate, id, sealed_key.as_slice()],
+            rusqlite::params![candidate, id, key.as_slice()],
         )?;
         if inserted != 0 {
             break candidate;
