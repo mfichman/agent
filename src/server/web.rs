@@ -5,6 +5,7 @@ use std::{
     borrow::Cow,
     io::{self, Cursor, Read, Write},
     path::Path,
+    time::Duration,
 };
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
@@ -22,6 +23,12 @@ impl Read for RpcStream<'_> {
         } else {
             self.socket.read(buf)
         }
+    }
+}
+
+impl RpcStream<'_> {
+    pub(super) fn set_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.socket.set_read_timeout(timeout)
     }
 }
 

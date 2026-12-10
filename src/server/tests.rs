@@ -1,7 +1,8 @@
 use super::*;
 use crate::model::Model;
+use crate::CancelToken;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 #[test]
 fn native_ui_keeps_its_key_in_the_daemon_store_and_rekeys_after_revocation() -> Result<()> {
@@ -114,7 +115,7 @@ fn spawning_respects_cancellation_and_capacity_without_leaving_partial_threads()
     store.create_project("test", dir.path().to_str().unwrap())?;
     let parent = store.create_thread(1, "parent", "fake")?;
     store.start(parent, "Start another thread")?;
-    lock(&server.scheduler.runs).insert(parent, Arc::new(AtomicBool::new(false)));
+    lock(&server.scheduler.runs).insert(parent, Arc::new(CancelToken::new()));
 
     assert!(server.scheduler.spawn_thread(parent, "  ", None).is_err());
     assert!(server.scheduler.spawn_thread(parent, &"x".repeat(257), None).is_err());
@@ -123,7 +124,7 @@ fn spawning_respects_cancellation_and_capacity_without_leaving_partial_threads()
     assert_eq!(store.threads()?.len(), 1);
     for _ in 0..7 {
         let id = store.create_thread(1, "other", "fake")?;
-        lock(&server.scheduler.runs).insert(id, Arc::new(AtomicBool::new(false)));
+        lock(&server.scheduler.runs).insert(id, Arc::new(CancelToken::new()));
     }
     let error = server.scheduler.spawn_thread(parent, "worker", Some("Do work")).unwrap_err();
     assert_eq!(error.to_string(), "At most eight runs may execute at once");

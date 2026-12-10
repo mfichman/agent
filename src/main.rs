@@ -97,34 +97,35 @@ fn run_ui(directory: &Path) -> Result<()> {
     let address = config.local_address();
     let identity = server::local_identity(&directory, &config.url)?;
     let listening = TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok();
-    let (errors, startup) = mpsc::channel();
     if !listening {
+        // The daemon signals readiness once its listeners are bound; no probing.
+        let (startup, ready) = mpsc::channel::<Result<(), String>>();
         let daemon = Server::new(directory, config)?;
         std::thread::spawn(move || {
-            if let Err(error) = daemon.serve() {
-                let _ = errors.send(format!("{error:#}"));
-            }
+            let signal = startup.clone();
+            let result = daemon.serve_ready(move || {
+                let _ = signal.send(Ok(()));
+            });
+            let _ = startup.send(Err(format!("{result:#}")));
         });
+        match ready.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => bail!("Cannot start daemon: {error}"),
+            Err(_) => bail!("The daemon did not become ready"),
+        }
     }
     // Dial the local listener, while checking its certificate against the configured hostname.
     let connect =
         move |identity| -> Result<RemoteAgent> { Ok(RemoteAgent::new(identity)?.connect_at(address)) };
-    let mut agent = connect(identity.clone())?;
-    for _ in 0..50 {
-        if let Ok(error) = startup.try_recv() {
-            bail!("Cannot start daemon: {error}");
-        }
-        if matches!(agent.call(&Request::List), Ok(Response::Overview(_))) {
-            return ::agent::ui::run(toml::to_string(&identity)?, move |profile| {
-                Ok(Box::new(connect(Identity::parse(profile)?)?))
-            });
-        }
-        if listening {
+    if listening {
+        let mut agent = connect(identity.clone())?;
+        if !matches!(agent.call(&Request::List), Ok(Response::Overview(_))) {
             bail!("Something is listening on {address}, but the daemon could not authenticate the local UI");
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    bail!("The daemon did not become ready");
+    ::agent::ui::run(toml::to_string(&identity)?, move |profile| {
+        Ok(Box::new(connect(Identity::parse(profile)?)?))
+    });
 }
 
 fn pair(args: &[String]) -> Result<()> {

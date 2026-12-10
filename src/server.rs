@@ -139,7 +139,9 @@ impl SettingsInner {
 
 impl Server {
     pub fn new(directory: PathBuf, config: Config) -> Result<Arc<Self>> {
-        let store = Store::open(&directory)?;
+        let mut store = Store::open(&directory)?;
+        let (changed_tx, changed_rx) = mpsc::channel();
+        store.set_commit_notifier(changed_tx);
         let models = store
             .cached_model_bodies()?
             .iter()
@@ -149,6 +151,28 @@ impl Server {
         let settings = Arc::new(Settings::new(models, store.api_keys()?));
         let store = Arc::new(Mutex::new(store));
         let clients = Arc::new(ConnectedClients::default());
+        // Change hub: every store commit lands here. Debounce a burst of commits
+        // (one quiet window) into a single broadcast, which stream loops push to
+        // clients; their List/Open refresh runs on that event, not on a timer.
+        let hub_clients = Arc::downgrade(&clients);
+        std::thread::spawn(move || {
+            while let Some(clients) = hub_clients.upgrade() {
+                if changed_rx.recv().is_err() {
+                    return;
+                }
+                loop {
+                    match changed_rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(()) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            clients.broadcast_changed();
+                            return;
+                        }
+                    }
+                }
+                clients.broadcast_changed();
+            }
+        });
         let scheduler = Arc::new(scheduler::Scheduler {
             runs: Mutex::default(),
             store: store.clone(),
@@ -166,7 +190,9 @@ impl Server {
 
     pub fn handle(self: &Arc<Self>, request: Request) -> Result<Response> {
         match request {
-            Request::PollClient { .. } => bail!("Client polling requires an authenticated connection"),
+            Request::Subscribe { .. } | Request::ReplyQuery { .. } => {
+                bail!("Requires an authenticated stream connection")
+            }
             Request::List => {
                 let (models, providers) = self.settings.snapshot();
                 let store = lock(&self.store);
@@ -240,25 +266,115 @@ impl Server {
         let call: wire::Call<Request> = rmp_serde::from_slice(&wire::binary(&mut ws)?)
             .map_err(|_| anyhow::anyhow!("Invalid request; is the client up to date?"))?;
         let name = lock(&self.store).device(&call.device, &call.key)?.context("Unknown or revoked device")?;
-        let reply = if call.version != VERSION {
-            Response::Error(format!("Expected protocol version {VERSION}"))
-        } else {
-            let result = match call.body {
-                Request::PollClient { platform, capabilities, replies } => self
-                    .clients
-                    .poll(ClientInfo { id: call.device, name, platform, capabilities }, replies)
-                    .map(Response::ClientQueries),
-                request => self.handle(request),
-            };
-            result.unwrap_or_else(|e| Response::Error(format!("{e:#}")))
+        if call.version != VERSION {
+            let reply = wire::encode(&Packet {
+                version: VERSION,
+                body: Response::Error(format!("Expected protocol version {VERSION}")),
+            })?;
+            ws.send(tungstenite::Message::Binary(reply.into()))?;
+            let _ = ws.close(None);
+            return Ok(());
+        }
+        let send_reply = |ws: &mut tungstenite::WebSocket<_>, reply: Response| -> Result<()> {
+            let reply = wire::encode(&Packet { version: VERSION, body: reply })?;
+            ws.send(tungstenite::Message::Binary(reply.into()))?;
+            Ok(())
         };
-        let reply = wire::encode(&Packet { version: VERSION, body: reply })?;
-        ws.send(tungstenite::Message::Binary(reply.into()))?;
+        match call.body {
+            Request::Subscribe { platform, capabilities } => {
+                // Short socket reads let this loop notice a disconnect between
+                // pushes; it turns a read timeout back into another event wait.
+                ws.get_mut().set_read_timeout(Duration::from_millis(50))?;
+                self.serve_stream(ws, call.device, name, platform, capabilities)
+            }
+            Request::ReplyQuery { reply } => {
+                let response = self
+                    .clients
+                    .reply(&call.device, reply)
+                    .map(|()| Response::Ok)
+                    .unwrap_or_else(|e| Response::Error(format!("{e:#}")));
+                send_reply(&mut ws, response)?;
+                let _ = ws.close(None);
+                Ok(())
+            }
+            request => {
+                let reply = self.handle(request).unwrap_or_else(|e| Response::Error(format!("{e:#}")));
+                send_reply(&mut ws, reply)?;
+                let _ = ws.close(None);
+                Ok(())
+            }
+        }
+    }
+
+    /// Serves one subscribed stream until the client goes away or is replaced:
+    /// pushes snapshot, queries, and change events as the hub/clients produce
+    /// them. Reads only detect close/ping between pushes (replies to queries
+    /// arrive as their own authenticated requests).
+    fn serve_stream<S: std::io::Read + std::io::Write>(
+        self: &Arc<Self>,
+        mut ws: tungstenite::WebSocket<S>,
+        device: String,
+        name: String,
+        platform: String,
+        capabilities: Vec<Capability>,
+    ) -> Result<()> {
+        let (queued, events) = mpsc::sync_channel(64);
+        let (generation, snapshot) = self
+            .clients
+            .subscribe(ClientInfo { id: device.clone(), name, platform, capabilities }, queued.clone())?;
+        let _ = queued.send(ServerEvent::Snapshot(snapshot));
+        let _ = queued.send(ServerEvent::Changed);
+        'stream: loop {
+            // Drain every pending push before waiting on the socket again.
+            loop {
+                match events.try_recv() {
+                    Ok(ServerEvent::Replaced) => {
+                        let packet = wire::encode(&Packet { version: VERSION, body: ServerEvent::Replaced })?;
+                        let _ = ws.send(tungstenite::Message::Binary(packet.into()));
+                        break 'stream;
+                    }
+                    Ok(event) => {
+                        let packet = wire::encode(&Packet { version: VERSION, body: event })?;
+                        ws.send(tungstenite::Message::Binary(packet.into()))?;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => break 'stream,
+                }
+            }
+            use std::io::ErrorKind;
+            match ws.read() {
+                Ok(tungstenite::Message::Ping(_)) => ws.flush()?,
+                Ok(
+                    tungstenite::Message::Pong(_)
+                    | tungstenite::Message::Text(_)
+                    | tungstenite::Message::Binary(_),
+                ) => {}
+                Ok(tungstenite::Message::Close(_)) => break,
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(error))
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        // Dropping the session fails its pending queries promptly.
+        self.clients.disconnect(&device, generation);
         let _ = ws.close(None);
         Ok(())
     }
 
     pub fn serve(self: Arc<Self>) -> Result<()> {
+        self.serve_inner(None)
+    }
+
+    /// Like `serve`, but invokes `ready` once every listener is bound.
+    pub fn serve_ready(self: Arc<Self>, ready: impl FnOnce() + Send + 'static) -> Result<()> {
+        self.serve_inner(Some(Box::new(ready)))
+    }
+
+    fn serve_inner(self: Arc<Self>, ready: Option<Box<dyn FnOnce() + Send>>) -> Result<()> {
         let tls = transport::tls_config(
             &self.directory.join(&self.config.cert),
             &self.directory.join(&self.config.key),
@@ -272,6 +388,9 @@ impl Server {
             .collect::<Result<Vec<_>>>()?;
         for listener in &listeners {
             println!("Listening on https://{}/ (RPC at /rpc)", listener.local_addr()?);
+        }
+        if let Some(ready) = ready {
+            ready();
         }
         let weak = Arc::downgrade(&self);
         std::thread::spawn(move || {

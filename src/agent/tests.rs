@@ -3,13 +3,13 @@ use crate::{
     connected_clients::ConnectedClients,
     model::Rates,
     protocol::{
-        Capability, ClientInfo, ClientReply, ClientRequest, ClientResponse, Effort, Role, ThreadState,
-        ToolCall, Usage,
+        Capability, ClientInfo, ClientReply, ClientRequest, ClientResponse, Effort, Role, ServerEvent,
+        ThreadState, ToolCall, Usage,
     },
     store::{SqliteMemory, SQL_DEFAULT_BYTES},
 };
 use serde_json::json;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 struct Script(Mutex<usize>);
 
@@ -89,9 +89,9 @@ fn run_edits_files_organizes_memory_and_accounts_for_each_model_call() -> Result
         &Script(Mutex::new(0)),
         &RunLimits { steps: 4, budget_nanousd: 10_000_000 },
         RunContext {
-            cancelled: &AtomicBool::new(false),
+            cancelled: &CancelToken::new(),
             memory: &mut memory,
-            clients: &crate::connected_clients::ConnectedClients::default(),
+            clients: &Arc::new(crate::connected_clients::ConnectedClients::default()),
             spawn_thread: None,
             store: &shared_store(dir.path())?,
         },
@@ -174,14 +174,15 @@ fn run_review_executes_only_safe_or_approved_commands() -> Result<()> {
     let thread = store.create_thread(1, "test", "fake")?;
     store.start(thread, "Write test markers.")?;
     let store = Mutex::new(store);
-    let clients = ConnectedClients::default();
+    let clients = Arc::new(ConnectedClients::default());
     let approver = ClientInfo {
         id: "workbench".into(),
         name: "Workbench".into(),
         platform: "test".into(),
         capabilities: vec![Capability::ApproveRun],
     };
-    clients.poll(approver.clone(), vec![])?;
+    let (pushed_tx, pushed) = std::sync::mpsc::sync_channel(16);
+    clients.subscribe(approver.clone(), pushed_tx)?;
     std::thread::scope(|scope| -> Result<()> {
         let worker = scope.spawn(|| {
             run(
@@ -190,7 +191,7 @@ fn run_review_executes_only_safe_or_approved_commands() -> Result<()> {
                 &RunScript,
                 &RunLimits { steps: 2, budget_nanousd: u64::MAX },
                 RunContext {
-                    cancelled: &AtomicBool::new(false),
+                    cancelled: &CancelToken::new(),
                     memory: &mut SqliteMemory::open(&dir.path().join("memory.sqlite"))?,
                     clients: &clients,
                     spawn_thread: None,
@@ -199,25 +200,22 @@ fn run_review_executes_only_safe_or_approved_commands() -> Result<()> {
             )
         });
         for (file, approved) in [("approved", true), ("denied", false)] {
-            let start = Instant::now();
             let query = loop {
-                if let Some(query) = clients.poll(approver.clone(), vec![])?.pop() {
+                let event = pushed.recv_timeout(Duration::from_secs(10)).expect("Missing approval");
+                if let ServerEvent::Query(query) = event {
                     if matches!(&query.request, ClientRequest::ApproveRun { command, .. }
                             if command.args.last().is_some_and(|arg| arg.contains(file)))
                     {
                         break query;
                     }
                 }
-                assert!(start.elapsed() < Duration::from_secs(10), "Missing approval for {file}");
-                std::thread::sleep(Duration::from_millis(10));
             };
             assert!(project.path().join("automatic").is_file());
             assert!(!project.path().join(file).exists());
             let reply = ClientReply { id: query.id, response: ClientResponse::RunApproval { approved } };
-            let other_device = ClientInfo { id: "other".into(), name: "Z Other".into(), ..approver.clone() };
-            assert!(clients.poll(other_device, vec![reply.clone()])?.is_empty());
-            assert_eq!(clients.poll(approver.clone(), vec![])?[0].id, query.id);
-            clients.poll(approver.clone(), vec![reply])?;
+            assert!(clients.reply("other", reply.clone()).is_err());
+            assert!(!worker.is_finished());
+            clients.reply("workbench", reply)?;
         }
         worker.join().unwrap()
     })?;
@@ -263,7 +261,7 @@ fn rate_limited_and_transient_errors_are_retried_within_budget_and_cancellation(
     let mut store = Store::open(dir.path())?;
     store.create_project("test", project.path().to_str().unwrap())?;
     let mut memory = SqliteMemory::open(&dir.path().join("memory.sqlite"))?;
-    let mut run_with = |provider: &dyn ModelProvider, cancelled: &AtomicBool| -> Result<()> {
+    let mut run_with = |provider: &dyn ModelProvider, cancelled: &CancelToken| -> Result<()> {
         let id = store.create_thread(1, "task", "fake")?;
         store.start(id, "Create answer.txt")?;
         run(
@@ -274,7 +272,7 @@ fn rate_limited_and_transient_errors_are_retried_within_budget_and_cancellation(
             RunContext {
                 cancelled,
                 memory: &mut memory,
-                clients: &crate::connected_clients::ConnectedClients::default(),
+                clients: &Arc::new(crate::connected_clients::ConnectedClients::default()),
                 spawn_thread: None,
                 store: &shared_store(dir.path())?,
             },
@@ -288,7 +286,7 @@ fn rate_limited_and_transient_errors_are_retried_within_budget_and_cancellation(
         script: Script(Mutex::new(0)),
         on_fail: None,
     };
-    run_with(&flaky, &AtomicBool::new(false))?;
+    run_with(&flaky, &CancelToken::new())?;
     assert_eq!(*flaky.script.0.lock().unwrap(), 3);
 
     // A provider that stays down fails after three tries.
@@ -298,22 +296,22 @@ fn rate_limited_and_transient_errors_are_retried_within_budget_and_cancellation(
         script: Script(Mutex::new(0)),
         on_fail: None,
     };
-    let error = format!("{:#}", run_with(&down, &AtomicBool::new(false)).unwrap_err());
+    let error = format!("{:#}", run_with(&down, &CancelToken::new()).unwrap_err());
     assert!(error.contains("slow down"), "{error}");
     assert_eq!(*down.script.0.lock().unwrap(), 0);
 
     // Cancellation during the backoff wait aborts instead of retrying,
     // even with a 30s server-suggested delay.
-    static CANCELLED: AtomicBool = AtomicBool::new(false);
+    static CANCELLED: std::sync::LazyLock<crate::CancelToken> =
+        std::sync::LazyLock::new(crate::CancelToken::new);
     let cancelling = Flaky {
         failures: Mutex::new(usize::MAX),
         error: classified(429, Duration::from_secs(30)),
         script: Script(Mutex::new(0)),
-        on_fail: Some(|| CANCELLED.store(true, Ordering::Relaxed)),
+        on_fail: Some(|| CANCELLED.cancel()),
     };
     let error = format!("{:#}", run_with(&cancelling, &CANCELLED).unwrap_err());
     assert!(error.contains("Run cancelled"), "{error}");
-    CANCELLED.store(false, Ordering::Relaxed);
     Ok(())
 }
 
@@ -365,9 +363,9 @@ fn running_threads_receive_inbox_messages_at_the_next_model_call() -> Result<()>
         &provider,
         &RunLimits { steps: 4, budget_nanousd: 10_000_000 },
         RunContext {
-            cancelled: &AtomicBool::new(false),
+            cancelled: &CancelToken::new(),
             memory: &mut memory,
-            clients: &crate::connected_clients::ConnectedClients::default(),
+            clients: &Arc::new(crate::connected_clients::ConnectedClients::default()),
             spawn_thread: None,
             store: &shared_store(dir.path())?,
         },

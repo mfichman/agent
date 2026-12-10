@@ -158,7 +158,7 @@ TLS encrypts every connection all the way to the daemon, and the client checks t
 
 Each pairing generates a random device ID and 256-bit key. Every request carries both inside TLS, and the daemon compares the key with its stored copy in constant time before acting, so only paired devices can make requests. Every paired device has full daemon access. Run `agent revoke data NAME` to reject that device's future requests. The local databases and model-provider traffic are not encrypted at this layer.
 
-Each WebSocket connection carries one versioned MessagePack request and its reply, up to 8 MiB. Upgrade daemon and clients together. Runs continue when clients disconnect; clients poll once a second for status, messages, and client queries.
+Each one-shot WebSocket connection carries one versioned MessagePack request and its reply, up to 8 MiB. Upgrade daemon and clients together (protocol v6). Workbench clients additionally open a persistent authenticated event stream on which the daemon pushes everything, so clients never poll: a change notification whenever daemon state changes (the client refreshes its overview and selected thread on that event, not on a timer), a snapshot of pending client queries whenever it (re)subscribes, and each new client query the moment it is created. Answers to queries travel back as their own authenticated requests, bound to the sending device and the query id. If the stream drops, the client reconnects with backoff and resynchronizes from the snapshot (already-answered questions are not reopened); runs continue while clients are disconnected. A few internal waits remain and none is client polling: the daemon re-discovers provider models hourly (catalogs offer no change event), the process tool watches a child's exit and cancellation on a short loop (std has no child-exit channel), SQL queries carry a progress-handler deadline, reconnects back off, and the stream loop's short socket reads only notice disconnects between pushes.
 
 The daemon allows up to eight concurrent runs, including multiple threads in the same project. Each thread can run only once at a time. Threads use the project folder unless a spawned thread has its own worktree. The process tool runs programs as the daemon's OS user. File-path checks and memory SQL restrictions do **not** constitute an OS sandbox.
 
@@ -171,15 +171,15 @@ The agent has two tools for interacting with connected clients:
 
 Questions show their originating thread. The harness supplies that identity. Choosing a suggested answer submits it; a written answer is submitted with Answer; Dismiss reports a tool error. State replies are client data, while explicit answers are user input. The model receives the result through its normal tool-call history.
 
-The daemon queues a typed `ClientRequest` for a client and waits for its reply through the `Clients` interface, which `ConnectedClients` implements. Native and browser clients poll over their authenticated WebSocket and dispatch that request to the workbench. There is no listener on the phone or desktop. Replies are correlated with the query and authenticated device; another device cannot answer the query.
+The daemon queues a typed `ClientRequest` for a connected client, pushes it on that client's event stream, and waits for its reply through the `Clients` interface, which `ConnectedClients` implements. Native and browser clients hold the authenticated stream open and dispatch pushed requests to the workbench. Replies are correlated with the query and authenticated device; another device cannot answer the query, and a second stream for the same device replaces the first.
 
-State queries time out after 10 seconds; user questions after 10 minutes. Stop cancels outstanding queries. Clients remain responsive while a question is pending, and closing or suspending one expires its presence after 10 seconds without polling. Queries and presence are transient. At most 16 queries may be pending per client.
+State queries time out after 10 seconds; user questions after 10 minutes. Stop cancels outstanding queries immediately (the run's cancellation token wakes the wait). Clients remain responsive while a question is pending. Presence is the live stream itself: closing or suspending a client ends its session at once and fails its pending queries (denying any outstanding run approval) rather than expiring a poll lease. Queries and presence are transient. At most 16 queries may be pending per client.
 
 ## Read the code
 
 Start with `protocol.rs`, then follow one request through:
 
-1. `client.rs`: the `Agent` and `Clients` interfaces and the background client loop.
+1. `session.rs`: the `Agent` interface, the background client loop, and pushed-query tracking.
 2. `wire.rs` and `wire/native.rs`: the profile, the request and reply encoding, and the WebSocket client.
 3. `server.rs`: request handling and background runs. `server/setup.rs` holds the config, first-run setup, and pairing; `connected_clients.rs` implements client discovery and queued reverse queries.
 4. `agent.rs`: the entire model/tool loop.

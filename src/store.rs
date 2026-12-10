@@ -3,7 +3,7 @@ use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::mpsc, time::Duration};
 
 mod sql;
 pub use sql::SqliteMemory;
@@ -76,6 +76,17 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         db.execute_batch(SCHEMA)?;
         Ok(Self(db))
+    }
+
+    /// Notifies on every commit to this connection (explicit transactions and
+    /// autocommit writes alike), so the server can push one coalesced change
+    /// event instead of clients polling. The sender must never block: it is an
+    /// unbounded channel drained by the server's hub thread.
+    pub fn set_commit_notifier(&mut self, notifier: mpsc::Sender<()>) {
+        self.0.commit_hook(Some(move || {
+            let _ = notifier.send(());
+            false
+        }));
     }
 
     /// Discovered model bodies from the last refresh.

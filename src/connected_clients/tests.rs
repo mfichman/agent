@@ -1,5 +1,6 @@
 use super::*;
 use std::thread;
+use std::time::Duration;
 
 fn info(id: &str) -> ClientInfo {
     ClientInfo {
@@ -10,70 +11,123 @@ fn info(id: &str) -> ClientInfo {
     }
 }
 
-fn pending(clients: &ConnectedClients, info: ClientInfo) -> Vec<ClientQuery> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+/// Subscribes a client and returns its generation and pushed-event receiver.
+fn subscribe(
+    clients: &ConnectedClients,
+    info: ClientInfo,
+) -> (u64, mpsc::Receiver<ServerEvent>, Vec<ClientQuery>) {
+    let (sender, receiver) = mpsc::sync_channel(16);
+    let (generation, snapshot) = clients.subscribe(info, sender).unwrap();
+    (generation, receiver, snapshot)
+}
+
+/// The next pushed query. Skips change notifications; no client polling is involved.
+fn next_query(receiver: &mpsc::Receiver<ServerEvent>) -> ClientQuery {
     loop {
-        let queries = clients.poll(info.clone(), vec![]).unwrap();
-        if !queries.is_empty() {
-            return queries;
+        match receiver.recv_timeout(Duration::from_secs(2)).expect("Query was not pushed") {
+            ServerEvent::Query(query) => return query,
+            ServerEvent::Changed => {}
+            other => panic!("Expected a pushed query, got {other:?}"),
         }
-        assert!(Instant::now() < deadline, "Query was not queued");
-        thread::sleep(Duration::from_millis(5));
     }
 }
 
 #[test]
 fn replies_are_bound_to_the_client_that_received_the_query() -> Result<()> {
-    let clients = ConnectedClients::default();
-    clients.poll(info("a"), vec![])?;
-    clients.poll(info("b"), vec![])?;
-    thread::scope(|scope| -> Result<()> {
-        let ask = ClientRequest::Ask { thread: 3, question: "Language?".into(), choices: vec![] };
-        let worker = scope.spawn(|| clients.query("a", ask, &AtomicBool::new(false)));
-        let query = pending(&clients, info("a")).remove(0);
-        let reply = |text: &str| ClientReply { id: query.id, response: ClientResponse::Answer(text.into()) };
-        clients.poll(info("b"), vec![reply("wrong device")])?;
-        assert!(!worker.is_finished());
-        clients.poll(info("a"), vec![reply("Rust")])?;
-        assert!(matches!(worker.join().unwrap()?, ClientResponse::Answer(answer) if answer == "Rust"));
-        Ok(())
-    })?;
-    assert!(clients.poll(info("a"), vec![])?.is_empty());
+    let clients = Arc::new(ConnectedClients::default());
+    let (_gen_a, events_a, _) = subscribe(&clients, info("a"));
+    let (_gen_b, events_b, _) = subscribe(&clients, info("b"));
+    let ask = ClientRequest::Ask { thread: 3, question: "Language?".into(), choices: vec![] };
+    let worker = {
+        let clients = clients.clone();
+        thread::spawn(move || clients.query("a", ask, &CancelToken::new()))
+    };
+    // The daemon pushes the query to a's stream without a being asked again;
+    // b is pushed nothing and cannot answer it.
+    let query = next_query(&events_a);
+    assert!(matches!(events_b.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout)));
+    let reply = |text: &str| ClientReply { id: query.id, response: ClientResponse::Answer(text.into()) };
+    assert!(clients.reply("b", reply("wrong device")).is_err());
+    assert!(!worker.is_finished());
+    clients.reply("a", reply("Rust"))?;
+    assert!(matches!(worker.join().unwrap()?, ClientResponse::Answer(answer) if answer == "Rust"));
+    assert!(clients.reply("a", reply("again")).is_err());
+    clients.broadcast_changed();
+    assert!(matches!(events_a.recv_timeout(Duration::from_secs(2)), Ok(ServerEvent::Changed)));
+    assert!(matches!(events_b.recv_timeout(Duration::from_secs(2)), Ok(ServerEvent::Changed)));
     Ok(())
 }
 
 #[test]
 fn cancellation_and_disconnect_remove_pending_requests() -> Result<()> {
-    let clients = ConnectedClients::default();
-    clients.poll(info("a"), vec![])?;
-    let cancelled = AtomicBool::new(false);
-    thread::scope(|scope| {
-        let worker = scope.spawn(|| clients.query("a", ClientRequest::State, &cancelled));
-        pending(&clients, info("a"));
-        cancelled.store(true, Ordering::Relaxed);
-        assert!(worker.join().unwrap().is_err());
-    });
-    assert!(clients.poll(info("a"), vec![])?.is_empty());
-    clients.sessions.lock().unwrap().get_mut("a").unwrap().seen = Instant::now() - LEASE;
+    let clients = Arc::new(ConnectedClients::default());
+    let (_gen, events, _) = subscribe(&clients, info("a"));
+    let cancelled = Arc::new(CancelToken::new());
+    let worker = {
+        let (clients, cancelled) = (clients.clone(), cancelled.clone());
+        thread::spawn(move || clients.query("a", ClientRequest::State, &cancelled))
+    };
+    next_query(&events);
+    cancelled.cancel();
+    assert!(worker.join().unwrap().unwrap_err().to_string().contains("cancelled"));
+
+    let (generation, events, _) = subscribe(&clients, info("a"));
+    let worker = {
+        let clients = clients.clone();
+        thread::spawn(move || clients.query("a", ClientRequest::State, &CancelToken::new()))
+    };
+    next_query(&events);
+    clients.disconnect("a", generation);
+    assert!(worker.join().unwrap().unwrap_err().to_string().contains("disconnected"));
     assert!(clients.list().is_empty());
-    assert!(clients.query("a", ClientRequest::State, &AtomicBool::new(false)).is_err());
+    assert!(clients.query("a", ClientRequest::State, &CancelToken::new()).is_err());
     Ok(())
 }
 
 #[test]
-fn capabilities_and_response_types_are_checked() -> Result<()> {
-    let clients = ConnectedClients::default();
+fn capabilities_response_types_and_replacement_are_checked() -> Result<()> {
+    let clients = Arc::new(ConnectedClients::default());
     let mut state_only = info("a");
     state_only.capabilities = vec![Capability::State];
-    clients.poll(state_only.clone(), vec![])?;
+    let (_gen, events, _) = subscribe(&clients, state_only.clone());
     let ask = ClientRequest::Ask { thread: 1, question: "?".into(), choices: vec![] };
-    assert!(clients.query("a", ask, &AtomicBool::new(false)).is_err());
-    thread::scope(|scope| -> Result<()> {
-        let worker = scope.spawn(|| clients.query("a", ClientRequest::State, &AtomicBool::new(false)));
-        let query = pending(&clients, state_only.clone()).remove(0);
-        let reply = ClientReply { id: query.id, response: ClientResponse::Answer("wrong type".into()) };
-        clients.poll(state_only, vec![reply])?;
-        assert!(worker.join().unwrap().is_err());
-        Ok(())
-    })
+    assert!(clients.query("a", ask, &CancelToken::new()).is_err());
+    let worker = {
+        let clients = clients.clone();
+        thread::spawn(move || clients.query("a", ClientRequest::State, &CancelToken::new()))
+    };
+    let query = next_query(&events);
+    clients
+        .reply("a", ClientReply { id: query.id, response: ClientResponse::Answer("wrong type".into()) })?;
+    assert!(worker.join().unwrap().unwrap_err().to_string().contains("wrong response kind"));
+
+    // A fresh stream for the same device replaces the old one and snapshots
+    // still-pending queries; disconnecting the stale generation is a no-op.
+    let (stale, _events, _) = subscribe(&clients, info("b"));
+    let worker = {
+        let clients = clients.clone();
+        thread::spawn(move || clients.query("b", ClientRequest::State, &CancelToken::new()))
+    };
+    let pending = next_query(&_events);
+    let (fresh, _new_events, snapshot) = subscribe(&clients, info("b"));
+    assert_eq!(snapshot.iter().map(|q| q.id).collect::<Vec<_>>(), [pending.id]);
+    assert!(matches!(_events.recv_timeout(Duration::from_secs(2)), Ok(ServerEvent::Replaced)));
+    clients.disconnect("b", stale);
+    assert_eq!(clients.list().iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    clients.reply(
+        "b",
+        ClientReply {
+            id: pending.id,
+            response: ClientResponse::State {
+                platform: "test".into(),
+                project: None,
+                thread: None,
+                view: "threads".into(),
+            },
+        },
+    )?;
+    assert!(worker.join().unwrap().is_ok());
+    clients.disconnect("b", fresh);
+    assert_eq!(clients.list().iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a"]);
+    Ok(())
 }

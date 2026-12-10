@@ -2,7 +2,7 @@
 use super::{run_workbench, Action, Event, Incoming};
 use crate::{
     protocol::*,
-    session::{apply_reply, client_queries, overview, refresh_requests, ClientPoller},
+    session::{apply_reply, overview, refresh_requests, ClientTracker},
     wire::{self, Identity, MAX_MESSAGE},
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -129,7 +129,7 @@ impl Socket {
     fn new(endpoint: &url::Url) -> Result<Self> {
         let ws = WebSocket::new(endpoint.as_str()).map_err(|_| anyhow!("Cannot open WebSocket"))?;
         ws.set_binary_type(BinaryType::Arraybuffer);
-        let (tx, events) = futures::channel::mpsc::channel(4);
+        let (tx, events) = futures::channel::mpsc::channel(64);
         let mut opened = tx.clone();
         let on_open = Closure::new(move || {
             let _ = opened.try_send(Ok(Vec::new()));
@@ -208,15 +208,96 @@ fn event(inbox: &UnboundedSender<Incoming>, value: Event) {
     let _ = inbox.unbounded_send(Incoming::Event(value));
 }
 
-async fn poll(agent: &BrowserAgent, poller: &mut ClientPoller) -> Result<Vec<ClientQuery>> {
-    client_queries(agent.call(&poller.request("web", &super::workbench_capabilities())).await?)
+enum StreamMessage {
+    Event(ServerEvent),
+    Closed,
 }
 
-async fn connect(profile: &str, inbox: &UnboundedSender<Incoming>) -> Result<(BrowserAgent, ClientPoller)> {
+/// Owns the subscribed socket and forwards pushes to the worker. Transient drops
+/// reconnect with backoff and the daemon re-snapshots pending queries on
+/// resubscribe; `Replaced` (a newer stream for this device) ends the pump.
+#[allow(clippy::too_many_arguments)]
+async fn stream_pump(
+    identity: Identity,
+    endpoint: url::Url,
+    generation: u64,
+    current: Rc<std::cell::Cell<u64>>,
+    events: UnboundedSender<(u64, StreamMessage)>,
+    mut ready: Option<futures::channel::oneshot::Sender<()>>,
+) {
+    let mut backoff: u32 = 250;
+    loop {
+        if current.get() != generation {
+            return;
+        }
+        let mut socket = match Socket::new(&endpoint) {
+            Ok(socket) => socket,
+            Err(_) => {
+                TimeoutFuture::new(backoff).await;
+                backoff = (backoff * 2).min(5000);
+                continue;
+            }
+        };
+        let subscribed = async {
+            socket.receive().await?;
+            let hello =
+                Request::Subscribe { platform: "web".into(), capabilities: super::workbench_capabilities() };
+            socket.send(&wire::request(&identity, &hello)?)
+        }
+        .await;
+        if subscribed.is_err() {
+            TimeoutFuture::new(backoff).await;
+            backoff = (backoff * 2).min(5000);
+            continue;
+        }
+        backoff = 250;
+        let mut replaced = false;
+        loop {
+            if current.get() != generation {
+                return;
+            }
+            match socket.receive().await {
+                Ok(bytes) => {
+                    let packet = match rmp_serde::from_slice::<Packet<ServerEvent>>(&bytes) {
+                        Ok(packet) if packet.version == VERSION => packet,
+                        _ => break,
+                    };
+                    if matches!(packet.body, ServerEvent::Replaced) {
+                        replaced = true;
+                        break;
+                    }
+                    let snapshot = matches!(packet.body, ServerEvent::Snapshot(_));
+                    if events.unbounded_send((generation, StreamMessage::Event(packet.body))).is_err() {
+                        return;
+                    }
+                    if snapshot {
+                        if let Some(ready) = ready.take() {
+                            let _ = ready.send(());
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if replaced {
+            let _ = events.unbounded_send((generation, StreamMessage::Closed));
+            return;
+        }
+        TimeoutFuture::new(backoff).await;
+        backoff = (backoff * 2).min(5000);
+    }
+}
+
+async fn connect(
+    profile: &str,
+    inbox: &UnboundedSender<Incoming>,
+    generation: u64,
+    current: &Rc<std::cell::Cell<u64>>,
+    events: UnboundedSender<(u64, StreamMessage)>,
+    replies: UnboundedSender<ClientReply>,
+) -> Result<(BrowserAgent, ClientTracker)> {
     let agent = BrowserAgent::new(profile)?;
     let overview = overview(agent.call(&Request::List).await?)?;
-    let mut poller = ClientPoller::default();
-    let queries = poll(&agent, &mut poller).await?;
     // Persist only after the daemon proves it knows this device's key. A bad QR
     // or failed connection must not replace an existing working pairing.
     let saved = storage().and_then(|storage| {
@@ -224,72 +305,141 @@ async fn connect(profile: &str, inbox: &UnboundedSender<Incoming>) -> Result<(Br
             .set_item(SAVED_IDENTITY, &toml::to_string(&agent.identity)?)
             .map_err(|_| anyhow!("Cannot save the device key in browser website data"))
     });
+    let replies = std::sync::Mutex::new(replies);
+    let tracker = ClientTracker::new(std::sync::Arc::new(move |reply: ClientReply| {
+        let _ = replies.lock().unwrap().unbounded_send(reply);
+    }));
+    let (ready_tx, ready_rx) = futures::channel::oneshot::channel::<()>();
+    wasm_bindgen_futures::spawn_local(stream_pump(
+        agent.identity.clone(),
+        agent.endpoint.clone(),
+        generation,
+        current.clone(),
+        events,
+        Some(ready_tx),
+    ));
+    // Report connected only once the daemon has registered this stream (its
+    // first push is the pending-query snapshot), matching the native client.
+    match select(Box::pin(ready_rx), TimeoutFuture::new(15_000)).await {
+        Either::Left((Ok(()), _)) => {}
+        Either::Left((Err(_), _)) => bail!("Event stream closed while subscribing"),
+        Either::Right(_) => bail!("Timed out subscribing to daemon events"),
+    }
     event(inbox, Event::Connected);
     event(inbox, Event::Reply(Response::Overview(overview)));
-    poller.received(queries, &|message| {
-        let _ = inbox.unbounded_send(message);
-    });
     if let Err(error) = saved {
         event(
             inbox,
             Event::Error(format!("Connected, but {error}. Allow website storage to remember this device.")),
         );
     }
-    Ok((agent, poller))
+    Ok((agent, tracker))
 }
 
 async fn worker(mut actions: UnboundedReceiver<Action>, inbox: UnboundedSender<Incoming>) {
-    let mut connected = None;
+    let (events_tx, events_rx) = unbounded::<(u64, StreamMessage)>();
+    let (replies_tx, replies_rx) = unbounded::<ClientReply>();
+    // Keep senders alive for the worker's life so these branches never close.
+    let _keep_events = events_tx.clone();
+    let _keep_replies = replies_tx.clone();
+    let mut events = events_rx.fuse();
+    let mut replies = replies_rx.fuse();
+    let mut connected: Option<BrowserAgent> = None;
+    let mut tracker: Option<ClientTracker> = None;
     let mut selected = None;
+    let mut generation: u64 = 0;
+    let current = Rc::new(std::cell::Cell::new(0u64));
     loop {
-        let action = if connected.is_some() {
-            match select(actions.next(), TimeoutFuture::new(1000)).await {
-                Either::Left((Some(action), _)) => Some(action),
-                Either::Left((None, _)) => break,
-                Either::Right(_) => None,
-            }
-        } else if let Some(action) = actions.next().await {
-            Some(action)
-        } else {
-            break;
-        };
-        let direct = match action {
-            Some(Action::Connect(profile)) => {
-                match connect(&profile, &inbox).await {
-                    Ok(session) => {
-                        startup_event("agent-paired", "");
-                        connected = Some(session);
-                        selected = None;
+        futures::select! {
+            action = actions.next() => {
+                let Some(action) = action else { break };
+                match action {
+                    Action::Connect(profile) => {
+                        generation += 1;
+                        current.set(generation);
+                        match connect(&profile, &inbox, generation, &current, events_tx.clone(), replies_tx.clone()).await {
+                            Ok((agent, new_tracker)) => {
+                                startup_event("agent-paired", "");
+                                connected = Some(agent);
+                                tracker = Some(new_tracker);
+                                selected = None;
+                            }
+                            Err(error) => {
+                                // Invalidate any pump still retrying in the background.
+                                generation += 1;
+                                current.set(generation);
+                                startup_event("agent-pairing", &format!("{error:#}"));
+                                event(&inbox, Event::Error(format!("{error:#}")));
+                            }
+                        }
                     }
-                    Err(error) => {
-                        startup_event("agent-pairing", &format!("{error:#}"));
-                        event(&inbox, Event::Error(format!("{error:#}")));
+                    Action::ClearThread => selected = None,
+                    Action::Request(request) => {
+                        if let Some(agent) = &connected {
+                            let (requests, direct) = refresh_requests(Some(request), selected);
+                            for request in requests {
+                                let reply = agent.call(&request).await;
+                                if !apply_reply(&mut selected, request, direct, reply, |reply| event(&inbox, reply)) {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
-                continue;
             }
-            Some(Action::ClearThread) => {
-                selected = None;
-                continue;
+            message = events.next() => {
+                let Some((gen, message)) = message else { continue };
+                if gen != generation {
+                    continue;
+                }
+                match message {
+                    StreamMessage::Closed => {
+                        if let Some(tracker) = &mut tracker {
+                            tracker.forget_all(&|message| {
+                                let _ = inbox.unbounded_send(message);
+                            });
+                        }
+                        event(&inbox, Event::Error("Event stream closed; reconnect to receive live updates".into()));
+                    }
+                    StreamMessage::Event(ServerEvent::Changed) => {
+                        if let Some(agent) = &connected {
+                            let (requests, direct) = refresh_requests(None, selected);
+                            for request in requests {
+                                let reply = agent.call(&request).await;
+                                if !apply_reply(&mut selected, request, direct, reply, |reply| event(&inbox, reply)) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    StreamMessage::Event(ServerEvent::Query(query)) => {
+                        if let Some(tracker) = &mut tracker {
+                            tracker.query(query, &|message| {
+                                let _ = inbox.unbounded_send(message);
+                            });
+                        }
+                    }
+                    StreamMessage::Event(ServerEvent::Snapshot(queries)) => {
+                        if let Some(tracker) = &mut tracker {
+                            tracker.snapshot(queries, &|message| {
+                                let _ = inbox.unbounded_send(message);
+                            });
+                        }
+                    }
+                    StreamMessage::Event(ServerEvent::Replaced) => {}
+                }
             }
-            Some(Action::Request(request)) => Some(request),
-            None => None,
-        };
-        let Some((agent, poller)) = &mut connected else {
-            continue;
-        };
-        let (requests, direct) = refresh_requests(direct, selected);
-        for request in requests {
-            let reply = agent.call(&request).await;
-            if !apply_reply(&mut selected, request, direct, reply, |reply| event(&inbox, reply)) {
-                break;
+            reply = replies.next() => {
+                let Some(reply) = reply else { continue };
+                if let Some(agent) = &connected {
+                    match agent.call(&Request::ReplyQuery { reply }).await {
+                        Ok(Response::Ok) => {}
+                        Ok(Response::Error(error)) => event(&inbox, Event::Error(error)),
+                        Ok(_) => event(&inbox, Event::Error("Expected acknowledgement".into())),
+                        Err(error) => event(&inbox, Event::Error(format!("{error:#}"))),
+                    }
+                }
             }
-        }
-        match poll(agent, poller).await {
-            Ok(queries) => poller.received(queries, &|message| {
-                let _ = inbox.unbounded_send(message);
-            }),
-            Err(error) => event(&inbox, Event::Error(format!("{error:#}"))),
         }
     }
 }

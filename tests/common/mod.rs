@@ -99,9 +99,14 @@ pub fn serve(server: Arc<Server>, listener: TcpListener) -> Result<Serving> {
             match listener.accept() {
                 Ok((socket, _)) => {
                     let _ = socket.set_nonblocking(false);
-                    if let Err(error) = server.connection(socket, tls.clone()) {
-                        eprintln!("Test connection: {error:#}");
-                    }
+                    // A subscribed stream stays open, so each connection needs
+                    // its own thread or later RPCs would never be accepted.
+                    let (server, tls) = (server.clone(), tls.clone());
+                    thread::spawn(move || {
+                        if let Err(error) = server.connection(socket, tls) {
+                            eprintln!("Test connection: {error:#}");
+                        }
+                    });
                 }
                 Err(_) => thread::sleep(Duration::from_millis(5)),
             }

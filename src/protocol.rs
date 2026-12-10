@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 
 #[rustfmt::skip] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -90,10 +90,17 @@ pub enum Request {
         thread: i64,
         effort: Effort,
     },
-    PollClient {
+    /// Opens the persistent server-push stream for a workbench client. Only valid
+    /// as the first message on a connection; the daemon then pushes `ServerEvent`s
+    /// on it instead of replying once. Presence is this connection being live.
+    Subscribe {
         platform: String,
         capabilities: Vec<Capability>,
-        replies: Vec<ClientReply>,
+    },
+    /// Answers a `ClientQuery` pushed on the stream, as its own authenticated
+    /// one-shot request bound to the sending device and the query id.
+    ReplyQuery {
+        reply: ClientReply,
     },
     DeleteThread {
         thread: i64,
@@ -122,7 +129,6 @@ pub enum Response {
     Thread(ThreadView),
     Ok,
     Error(String),
-    ClientQueries(Vec<ClientQuery>),
     Directory(Directory),
     Attachment(AttachmentImage),
 }
@@ -134,6 +140,20 @@ pub struct Directory {
     pub path: String,
     pub separator: String,
     pub folders: Vec<String>,
+}
+
+/// Pushed daemon-to-client on a subscribed stream (protocol v6).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ServerEvent {
+    /// Daemon state changed; clients refresh with List/Open on this, not on a timer.
+    Changed,
+    /// Full pending-query snapshot on (re)subscribe: forget queries absent here,
+    /// show queries present here. Replaces repeated polling snapshots.
+    Snapshot(Vec<ClientQuery>),
+    /// One new client query, capability-filtered by the daemon.
+    Query(ClientQuery),
+    /// Another stream for this device replaced this one; close terminally.
+    Replaced,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

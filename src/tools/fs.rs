@@ -4,7 +4,6 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{
     io::Read,
-    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -39,8 +38,7 @@ impl Tools<'_> {
         let mut output = String::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         for entry in ignore::WalkBuilder::new(root).follow_links(false).build() {
-            if output.len() > 24 * 1024 || Instant::now() > deadline || self.cancelled.load(Ordering::Relaxed)
-            {
+            if output.len() > 24 * 1024 || Instant::now() > deadline || self.cancelled.is_cancelled() {
                 output.push_str("\n[truncated]");
                 break;
             }

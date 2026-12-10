@@ -6,12 +6,13 @@ use ::agent::{
     session::{self, Action, Event, Incoming},
     store::{SqliteMemory, Store},
     tools::Tools,
+    CancelToken,
 };
 use anyhow::{bail, Result};
 use serde_json::json;
 use std::{
     net::TcpListener,
-    sync::{atomic::AtomicBool, mpsc, Mutex},
+    sync::{mpsc, Mutex},
     thread,
     time::Duration,
 };
@@ -36,7 +37,7 @@ fn agent_queries_client_state_and_user_answers_over_authenticated_sockets() -> R
             }
             Incoming::Query { request, reply, .. } => {
                 if matches!(request, ClientRequest::State) {
-                    let _ = reply.send(ClientResponse::State {
+                    reply.send(ClientResponse::State {
                         platform: "test".into(),
                         project: Some(1),
                         thread: Some(1),
@@ -56,11 +57,24 @@ fn agent_queries_client_state_and_user_answers_over_authenticated_sockets() -> R
     assert_eq!(infos[0].name, "desktop");
     let id = infos[0].id.clone();
     let store = Store::open(dir.path())?;
-    store.create_project("test", project.path().to_str().unwrap())?;
+    // A mutation through the daemon pushes a change to the connected client,
+    // which refreshes its overview with no action or timer on the client side.
+    let created = server.handle(Request::CreateProject {
+        name: "test".into(),
+        path: project.path().to_str().unwrap().into(),
+    })?;
+    assert!(matches!(created, Response::Ok));
+    loop {
+        match receive.recv_timeout(Duration::from_secs(5))? {
+            Event::Reply(Response::Overview(overview)) if !overview.projects.is_empty() => break,
+            Event::Error(error) => bail!(error),
+            _ => {}
+        }
+    }
     let origin = store.create_thread(1, "origin", "fake")?;
     let root = project.path().canonicalize()?;
     let mut memory = SqliteMemory::open(&dir.path().join("memory.sqlite"))?;
-    let cancelled = AtomicBool::new(false);
+    let cancelled = CancelToken::new();
     let mut tools = Tools {
         root: &root,
         memory: &mut memory,
@@ -90,7 +104,7 @@ fn agent_queries_client_state_and_user_answers_over_authenticated_sockets() -> R
             memory: &mut memory,
             app: &std::sync::Mutex::new(store),
             thread: origin,
-            cancelled: &AtomicBool::new(false),
+            cancelled: &CancelToken::new(),
             clients: &daemon.clients,
             spawn_thread: None,
         };
@@ -114,7 +128,7 @@ fn agent_queries_client_state_and_user_answers_over_authenticated_sockets() -> R
             _ => {}
         }
     }
-    answer.send(ClientResponse::Answer("Rust".into()))?;
+    answer.send(ClientResponse::Answer("Rust".into()));
     assert!(matches!(question.join().unwrap()?,ClientResponse::Answer(text) if text=="Rust"));
     drop(actions);
     drop(serving);
