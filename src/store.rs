@@ -9,8 +9,7 @@ use std::{
 
 /// Latest `app_threads` shape (schema v3): renames `cost`, adds `effort` and
 /// `worktree_path`, and never exposes retired columns such as `labels`.
-/// Schema v4 adds the per-device `role` and drops the 32-byte `psk` length
-/// check so PSKs can be stored sealed (longer than the raw key).
+/// Schema v4 adds the per-device `role` and drops the 32-byte `psk` length check.
 const APP_THREADS_VIEW: &str = "CREATE VIEW app_threads AS
     SELECT id,project,title,model,state,cost AS cost_nanousd,effort,worktree_path FROM threads;";
 
@@ -42,7 +41,7 @@ pub struct Store(pub Connection);
 ///   such as `labels` without rewriting thread rows.
 /// - v3→4: adds `paired_devices.role` (`full` default; `read_only` devices may
 ///   not issue mutating requests) and recreates `paired_devices` without the
-///   raw-key length check so sealed PSKs fit.
+///   raw-key length check on `psk`.
 fn migrate(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > SCHEMA_VERSION {
@@ -122,7 +121,7 @@ fn migrate(db: &Connection) -> Result<()> {
         tx.execute(APP_THREADS_VIEW, [])?;
     }
     if version < 4 {
-        // Device roles, and room for sealed PSKs (the old CHECK pinned length(psk)=32).
+        // Device roles; the old CHECK pinned length(psk)=32 and is dropped here.
         ensure_column(
             &tx,
             "paired_devices",
@@ -156,130 +155,6 @@ fn ensure_column(db: &Connection, table: &str, column: &str, ddl: &str) -> Resul
     Ok(())
 }
 
-/// Hex-encodes the 32-byte secrets master key for its `settings` row.
-/// Decodes the hex master key an encrypted-revision database kept in its
-/// `settings` table. Only used by [`unseal_saved_secrets`] during migration.
-fn decode_key_hex(encoded: &str) -> Result<[u8; 32]> {
-    let mut bytes = Vec::with_capacity(encoded.len() / 2);
-    let mut at = 0;
-    while at < encoded.len() {
-        let pair = encoded.get(at..at + 2).context("Invalid secrets key encoding")?;
-        bytes
-            .push(u8::from_str_radix(pair, 16).map_err(|_| anyhow::anyhow!("Invalid secrets key encoding"))?);
-        at += 2;
-    }
-    bytes.try_into().map_err(|_| anyhow::anyhow!("Stored secrets key must be 32 bytes"))
-}
-
-/// One-time migration for databases written by the short-lived encrypted
-/// revision: if a `secrets_key` settings row exists, decrypt every sealed
-/// API key and device PSK with it, rewrite them as plaintext, and drop the
-/// row (plus any leftover legacy `secrets.key` file). Runs in one transaction
-/// at open; a database without the row is untouched. The format below
-/// (`AGS1` magic, SHA-256 counter keystream, HMAC-SHA256 tag) mirrors the
-/// deleted `secrets` module exactly — it exists only to read those rows.
-fn unseal_saved_secrets(db: &Connection, directory: &Path) -> Result<()> {
-    use base64::Engine;
-    use sha2::{Digest, Sha256};
-
-    fn subkey(master: &[u8; 32], label: &[u8]) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(master);
-        hasher.update(label);
-        hasher.finalize().into()
-    }
-    fn unseal(master: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>> {
-        const MAGIC: &[u8; 4] = b"AGS1";
-        if sealed.len() < 4 + 16 + 32 || &sealed[..4] != MAGIC {
-            bail!("Legacy sealed secret has an unrecognized format");
-        }
-        let (nonce, rest) = sealed[4..].split_at(16);
-        let (ciphertext, tag) = rest.split_at(rest.len() - 32);
-        // HMAC-SHA256 under the mac subkey, verified before decrypting.
-        let mac_key = subkey(master, b"agent-secrets-mac-v1");
-        let mut ipad = [0x36u8; 64];
-        let mut opad = [0x5cu8; 64];
-        for (i, byte) in mac_key.iter().enumerate() {
-            ipad[i] ^= byte;
-            opad[i] ^= byte;
-        }
-        let mut inner = Sha256::new();
-        inner.update(ipad);
-        inner.update(MAGIC);
-        inner.update(nonce);
-        inner.update(ciphertext);
-        let inner_hash: [u8; 32] = inner.finalize().into();
-        let mut outer = Sha256::new();
-        outer.update(opad);
-        outer.update(inner_hash);
-        if outer.finalize().as_slice() != tag {
-            bail!("Legacy sealed secret failed authentication");
-        }
-        let enc_key = subkey(master, b"agent-secrets-enc-v1");
-        let mut plaintext = ciphertext.to_vec();
-        for (block_index, chunk) in plaintext.chunks_mut(32).enumerate() {
-            let mut hasher = Sha256::new();
-            hasher.update(enc_key);
-            hasher.update(nonce);
-            hasher.update((block_index as u64).to_be_bytes());
-            let block: [u8; 32] = hasher.finalize().into();
-            for (byte, key_byte) in chunk.iter_mut().zip(block.iter()) {
-                *byte ^= key_byte;
-            }
-        }
-        Ok(plaintext)
-    }
-
-    let encoded: Option<String> =
-        db.query_row("SELECT value FROM settings WHERE name='secrets_key'", [], |r| r.get(0)).optional()?;
-    let Some(encoded) = encoded else {
-        return Ok(());
-    };
-    let master = decode_key_hex(&encoded)?;
-    let tx = db.unchecked_transaction()?;
-    let mut statement = tx.prepare("SELECT env,value FROM api_keys")?;
-    let mut rows = statement.query([])?;
-    let mut api_keys = Vec::new();
-    while let Some(row) = rows.next()? {
-        let env: String = row.get(0)?;
-        let value: String = row.get(1)?;
-        if let Some(encoded) = value.strip_prefix("sealed:v1:") {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .context("Legacy sealed API key is not valid base64")?;
-            let plaintext =
-                String::from_utf8(unseal(&master, &bytes)?).context("Legacy sealed API key is not UTF-8")?;
-            api_keys.push((env, plaintext));
-        }
-    }
-    drop(rows);
-    drop(statement);
-    for (env, plaintext) in api_keys {
-        tx.execute("UPDATE api_keys SET value=?1 WHERE env=?2", params![plaintext, env])?;
-    }
-    let mut statement = tx.prepare("SELECT name,psk FROM paired_devices")?;
-    let mut rows = statement.query([])?;
-    let mut devices = Vec::new();
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(0)?;
-        let psk: Vec<u8> = row.get(1)?;
-        // Rows paired before sealing existed are already raw; only `AGS1` blobs unseal.
-        if psk.len() >= 4 && &psk[..4] == b"AGS1" {
-            devices.push((name, unseal(&master, &psk)?));
-        }
-    }
-    drop(rows);
-    drop(statement);
-    for (name, psk) in devices {
-        tx.execute("UPDATE paired_devices SET psk=?1 WHERE name=?2", params![psk, name])?;
-    }
-    tx.execute("DELETE FROM settings WHERE name='secrets_key'", [])?;
-    tx.commit()?;
-    // The encrypted revision's standalone key file is obsolete now.
-    let _ = std::fs::remove_file(directory.join("secrets.key"));
-    Ok(())
-}
-
 impl Store {
     pub fn open(directory: &Path) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
@@ -287,7 +162,6 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         migrate(&db)?;
-        unseal_saved_secrets(&db, directory)?;
         Ok(Self(db))
     }
 
@@ -1336,57 +1210,9 @@ mod tests {
                     .0
                     .query_row("SELECT value FROM api_keys WHERE env='EXAMPLE_API_KEY'", [], |r| r.get(0))?;
             assert_eq!(raw, "sk-plainGood", "keys are stored unencrypted");
-            assert!(
-                store.0.query_row("SELECT count(*) FROM settings WHERE name='secrets_key'", [], |r| r
-                    .get::<_, i64>(0))?
-                    == 0,
-                "no master key row is kept"
-            );
         }
-        assert!(!dir.path().join("secrets.key").exists());
         let store = Store::open(dir.path())?;
         assert_eq!(store.api_keys()?["EXAMPLE_API_KEY"], "sk-plainGood");
-        Ok(())
-    }
-
-    #[test]
-    fn values_sealed_by_the_encrypted_revision_are_unsealed_on_open() -> Result<()> {
-        // Fixtures sealed with key [7u8; 32] under the deleted revision's format:
-        // "sk-legacyGood" as text, and bytes 1..=32 as a device PSK.
-        const SEALED_API_KEY: &str =
-            "sealed:v1:QUdTMQABAgMEBQYHCAkKCwwNDg+GiXxGokHXZcY/XusNFJJc9zBBkUnI90C8Y0NawiEibA2pUosCDkQkJ/aweU0=";
-        const SEALED_PSK_HEX: &str = "41475331101112131415161718191a1b1c1d1e1f5eec6f80f1b43d0da8db291dbf53b57270a2b90e6802d0902c0ed183a6abedb8b333f232547bb2c534e881150599e72d36fe2ceef23170fd6aa0dd52ff5727a1";
-        let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("secrets.key"), [7u8; 32])?;
-        {
-            let db = Connection::open(dir.path().join("app.sqlite"))?;
-            db.execute_batch("PRAGMA journal_mode=WAL;")?;
-            migrate(&db)?;
-            db.execute("INSERT INTO settings(name,value) VALUES ('secrets_key',?1)", ["07".repeat(32)])?;
-            db.execute("INSERT INTO api_keys(env,value) VALUES ('LEGACY_API_KEY',?1)", [SEALED_API_KEY])?;
-            let psk: Vec<u8> = (0..SEALED_PSK_HEX.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(&SEALED_PSK_HEX[at..at + 2], 16).unwrap())
-                .collect();
-            db.execute(
-                "INSERT INTO paired_devices(name,id,psk) VALUES ('legacy-device','legacy-id',?1)",
-                [psk],
-            )?;
-        }
-        let store = Store::open(dir.path())?;
-        assert_eq!(store.api_keys()?["LEGACY_API_KEY"], "sk-legacyGood");
-        let raw: String =
-            store.0.query_row("SELECT value FROM api_keys WHERE env='LEGACY_API_KEY'", [], |r| r.get(0))?;
-        assert_eq!(raw, "sk-legacyGood", "migrated values are rewritten as plaintext");
-        let expected_psk: Vec<u8> = (1..=32u8).collect();
-        assert_eq!(store.device_key("legacy-id")?.unwrap().as_slice(), expected_psk.as_slice());
-        assert!(
-            store.0.query_row("SELECT count(*) FROM settings WHERE name='secrets_key'", [], |r| r
-                .get::<_, i64>(0))?
-                == 0,
-            "master key row removed after migration"
-        );
-        assert!(!dir.path().join("secrets.key").exists(), "legacy key file removed");
         Ok(())
     }
 
