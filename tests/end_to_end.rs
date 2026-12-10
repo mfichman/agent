@@ -4,7 +4,7 @@ use ::agent::{
     protocol::*,
     server::{Config, Server},
     session::Agent,
-    store::{SqliteMemory, SQL_DEFAULT_BYTES},
+    store::{SqliteMemory, Store, SQL_DEFAULT_BYTES},
 };
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -526,5 +526,54 @@ fn cancelled_run_pauses_its_queue_until_explicit_resume_even_after_restart() -> 
     }
     let view = wait_for_thread(|request| server.handle(request), thread)?;
     assert!(view.queued.is_empty());
+    Ok(())
+}
+
+#[test]
+fn restart_resumes_a_running_thread_and_then_its_queue() -> Result<()> {
+    let api = TcpListener::bind("127.0.0.1:0")?;
+    api.set_nonblocking(true)?;
+    let dir = tempfile::tempdir()?;
+    let project = tempfile::tempdir()?;
+    common::init(dir.path(), &["127.0.0.1:0".parse()?])?;
+    common::fake_model(dir.path(), &format!("http://{}/chat/completions", api.local_addr()?))?;
+    let config = Config::load(dir.path())?;
+
+    // Seed the transcript a killed daemon would leave: a turn still `running`, its latest
+    // tool call never answered, and a follow-up queued behind it.
+    let thread = {
+        let mut store = Store::open(dir.path())?;
+        store.create_project("test", project.path().to_str().unwrap())?;
+        let id = store.create_thread(1, "task", "fake")?;
+        store.set_effort(id, Effort::Low)?;
+        store.start(id, "Initial task")?;
+        let mut message = Message::text(Role::Assistant, "");
+        message.calls = vec![ToolCall {
+            id: "pending".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "notes.txt"}),
+        }];
+        store.append(id, &message)?;
+        store.enqueue(id, "Saved follow-up")?;
+        id
+    };
+
+    // Constructing the daemon again (the restart) resumes the thread on its own.
+    let server = Server::new(dir.path().into(), config)?;
+    let (mut socket, request) = accept_completion(&api)?;
+    assert_eq!(user_turns(&request), ["Initial task"], "queued follow-up must wait for the resumed turn");
+    let body = request.to_string();
+    assert!(body.contains("Execution interrupted"), "dangling call answered as interrupted: {body}");
+    assert!(body.contains("read_file"), "{body}");
+    http_completion(&mut socket, json!({"role": "assistant", "content": "Resumed answer"}))?;
+
+    let (mut socket, request) = accept_completion(&api)?;
+    assert_eq!(user_turns(&request), ["Initial task", "Saved follow-up"]);
+    http_completion(&mut socket, json!({"role": "assistant", "content": "Follow-up answer"}))?;
+
+    let view = wait_for_thread(|request| server.handle(request), thread)?;
+    assert!(view.queued.is_empty());
+    assert!(view.messages.iter().any(|m| m.text.contains("Resuming it")));
+    assert_eq!(view.messages.last().unwrap().text, "Follow-up answer");
     Ok(())
 }

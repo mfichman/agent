@@ -140,12 +140,6 @@ impl SettingsInner {
 impl Server {
     pub fn new(directory: PathBuf, config: Config) -> Result<Arc<Self>> {
         let store = Store::open(&directory)?;
-        for thread in store.threads()?.iter().filter(|t| t.state == ThreadState::Running) {
-            store.finish(
-                thread.id,
-                Some("Daemon restarted during this run. Check the workspace before continuing."),
-            )?;
-        }
         let models = store
             .cached_model_bodies()?
             .iter()
@@ -163,7 +157,11 @@ impl Server {
             config: config.clone(),
             directory: directory.clone(),
         });
-        Ok(Arc::new(Self { directory, config, store, settings, scheduler, clients }))
+        let server = Arc::new(Self { directory, config, store, settings, scheduler, clients });
+        // Threads the previous daemon left running resume in place instead of being
+        // marked stopped; see Scheduler::resume_interrupted.
+        server.scheduler.resume_interrupted();
+        Ok(server)
     }
 
     pub fn handle(self: &Arc<Self>, request: Request) -> Result<Response> {

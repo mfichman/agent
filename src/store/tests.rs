@@ -324,6 +324,42 @@ fn queued_messages_are_bounded_per_thread_and_deleted_with_their_thread() -> Res
 }
 
 #[test]
+fn prepare_resume_repairs_an_interrupted_turn_without_stopping_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    store.create_project("project", dir.path().to_str().unwrap())?;
+    let id = store.create_thread(1, "task", "test")?;
+    store.start(id, "work")?;
+    let mut message = Message::text(Role::Assistant, "");
+    message.calls = vec![
+        ToolCall { id: "done".into(), name: "read_file".into(), arguments: json!({}) },
+        ToolCall { id: "pending".into(), name: "run".into(), arguments: json!({}) },
+    ];
+    store.append(id, &message)?;
+    let mut reply = Message::text(Role::Tool, "file content");
+    reply.call_id = Some("done".into());
+    store.append(id, &reply)?;
+
+    store.prepare_resume(id)?;
+    assert_eq!(store.thread(id)?.state, ThreadState::Running);
+    let messages = store.messages(id)?;
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[3].call_id.as_deref(), Some("pending"));
+    assert!(messages[3].text.starts_with("Execution interrupted;"));
+    assert_eq!(messages[4].role, Role::Notice);
+    assert!(messages[4].text.contains("Resuming it"));
+
+    // Repairing again adds no second interrupted reply for the same call.
+    store.prepare_resume(id)?;
+    let messages = store.messages(id)?;
+    assert_eq!(messages.iter().filter(|m| m.call_id.as_deref() == Some("pending")).count(), 1);
+
+    store.finish(id, None)?;
+    assert!(store.prepare_resume(id).is_err(), "only a still-running turn can be prepared for resume");
+    Ok(())
+}
+
+#[test]
 fn thread_inbox_survives_reopening_and_delivers_once_in_order() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let project = tempfile::tempdir()?;

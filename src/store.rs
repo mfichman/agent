@@ -464,6 +464,46 @@ impl Store {
         Self::append_to(tx, thread, &Message::text(Role::User, text))
     }
 
+    /// Repairs a turn a stopped daemon left `running`, so a fresh worker can resume it in
+    /// place: calls whose replies were never recorded get interrupted replies, a notice
+    /// records the restart, and the thread stays `running` for the relaunch.
+    pub fn prepare_resume(&self, thread: i64) -> Result<()> {
+        // No worker owns this thread yet. Read the transcript before taking the write lock.
+        let messages = self.messages(thread)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        if tx.execute("UPDATE threads SET state='running' WHERE id=?1 AND state='running'", [thread])? != 1 {
+            bail!("Thread is not running after the daemon stopped, or does not exist");
+        }
+        Self::append_missing_tool_replies(&tx, thread, &messages)?;
+        Self::append_to(
+            &tx,
+            thread,
+            &Message::text(
+                Role::Notice,
+                "Daemon restarted during this run. Resuming it; check the workspace before continuing.",
+            ),
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    /// Appends an interrupted reply for every call in the latest tool batch with no reply
+    /// yet, so the next model request sees a complete exchange instead of re-running them.
+    fn append_missing_tool_replies(db: &Connection, thread: i64, messages: &[Message]) -> Result<()> {
+        if let Some(last) = messages.iter().rposition(|m| m.role == Role::Assistant && !m.calls.is_empty()) {
+            for call in &messages[last].calls {
+                if !messages[last + 1..].iter().any(|m| m.call_id.as_deref() == Some(&call.id)) {
+                    let mut message = Message::text(
+                        Role::Tool,
+                        "Execution interrupted; inspect the workspace before retrying.",
+                    );
+                    message.call_id = Some(call.id.clone());
+                    Self::append_to(db, thread, &message)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn finish(&self, thread: i64, error: Option<&str>) -> Result<()> {
         self.finish_turn(thread, error, false)
     }
@@ -473,18 +513,7 @@ impl Store {
         // This thread's worker is done writing to the transcript. Read it before taking the write lock.
         let messages = self.messages(thread)?;
         let tx = rusqlite::Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
-        if let Some(last) = messages.iter().rposition(|m| m.role == Role::Assistant && !m.calls.is_empty()) {
-            for call in &messages[last].calls {
-                if !messages[last + 1..].iter().any(|m| m.call_id.as_deref() == Some(&call.id)) {
-                    let mut message = Message::text(
-                        Role::Tool,
-                        "Execution interrupted; inspect the workspace before retrying.",
-                    );
-                    message.call_id = Some(call.id.clone());
-                    Self::append_to(&tx, thread, &message)?;
-                }
-            }
-        }
+        Self::append_missing_tool_replies(&tx, thread, &messages)?;
         if let Some(error) = error {
             Self::append_to(&tx, thread, &Message::text(Role::Notice, error))?;
         }

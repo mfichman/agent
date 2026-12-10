@@ -140,7 +140,7 @@ fn spawning_respects_cancellation_and_capacity_without_leaving_partial_threads()
 }
 
 #[test]
-fn restart_recovers_running_threads_without_starting_their_queue() -> Result<()> {
+fn restart_stops_running_threads_it_cannot_resume_without_starting_their_queue() -> Result<()> {
     let dir = tempfile::tempdir()?;
     init(dir.path())?;
     let mut store = Store::open(dir.path())?;
@@ -154,6 +154,7 @@ fn restart_recovers_running_threads_without_starting_their_queue() -> Result<()>
     assert_eq!(view.thread.state, ThreadState::Stopped);
     assert_eq!(view.messages.len(), 2);
     assert!(view.messages[1].text.contains("Daemon restarted"));
+    assert!(view.messages[1].text.contains("could not be resumed"));
     assert_eq!(view.queued.len(), 1);
     assert_eq!(view.queued[0].text, "Pending task");
     Ok(())

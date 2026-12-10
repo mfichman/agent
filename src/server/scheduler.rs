@@ -5,7 +5,7 @@ use crate::agent::{self, RunContext, RunLimits};
 use crate::{
     lock,
     model::Model,
-    protocol::{Effort, Thread},
+    protocol::{Effort, Thread, ThreadState},
 };
 use anyhow::{bail, Context, Result};
 use std::{
@@ -201,6 +201,54 @@ impl Scheduler {
                 store: &self.store,
             },
         )
+    }
+
+    /// Relaunches runs a stopped daemon left in `running`, continuing their transcripts in
+    /// place; queued messages follow once the resumed turn succeeds (see `complete_turn`).
+    /// A thread that cannot resume is finished as stopped instead, so it is never stranded
+    /// `running` with no worker and its queue stays put for `ResumeQueue`. Threads already
+    /// stopped (cancelled or failed) are left alone.
+    pub(super) fn resume_interrupted(self: &Arc<Self>) {
+        let interrupted: Vec<i64> = match lock(&self.store).threads() {
+            Ok(threads) => threads
+                .into_iter()
+                .filter(|thread| thread.state == ThreadState::Running)
+                .map(|thread| thread.id)
+                .collect(),
+            Err(error) => {
+                eprintln!("Listing threads to resume after restart: {error:#}");
+                return;
+            }
+        };
+        for thread in interrupted {
+            let (mut runs, store) = (lock(&self.runs), lock(&self.store));
+            if runs.contains_key(&thread) {
+                continue;
+            }
+            let failure = match ensure_run_capacity(&runs) {
+                Err(error) => Some(error),
+                Ok(()) => match self.thread_model(&store, thread) {
+                    Ok((info, model)) => match store.prepare_resume(thread) {
+                        Ok(()) => {
+                            self.launch_turns(&mut runs, info, model);
+                            None
+                        }
+                        Err(error) => Some(error),
+                    },
+                    Err(error) => Some(error),
+                },
+            };
+            if let Some(error) = failure {
+                eprintln!("Resuming thread {thread} after restart: {error:#}");
+                let message = format!(
+                    "Daemon restarted during this run, but it could not be resumed: {error:#}. \
+                     Check the workspace before continuing; queued messages are kept."
+                );
+                if let Err(error) = store.finish(thread, Some(&message)) {
+                    eprintln!("Finishing unresumed thread {thread}: {error:#}");
+                }
+            }
+        }
     }
 
     pub(super) fn send(self: &Arc<Self>, thread: i64, text: &str) -> Result<()> {
