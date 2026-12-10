@@ -1,11 +1,11 @@
 mod compaction;
 
 use crate::{
-    client::Clients,
+    connected_clients::ConnectedClients,
     lock,
     model::{Completion, Model, ModelProvider, ProviderError},
     protocol::{Message, RunCommand},
-    store::{MemoryStore, Store},
+    store::{SqliteMemory, Store},
     tools::{SpawnThread, Tools},
 };
 use anyhow::{bail, Result};
@@ -36,8 +36,8 @@ pub struct RunLimits {
 
 pub struct RunContext<'a> {
     pub cancelled: &'a AtomicBool,
-    pub memory: &'a mut dyn MemoryStore,
-    pub clients: &'a dyn Clients,
+    pub memory: &'a mut SqliteMemory,
+    pub clients: &'a ConnectedClients,
     pub spawn_thread: Option<&'a SpawnThread<'a>>,
     pub store: &'a Mutex<Store>,
 }

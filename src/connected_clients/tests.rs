@@ -1,5 +1,4 @@
 use super::*;
-use crate::client::Clients;
 use std::thread;
 
 fn info(id: &str) -> ClientInfo {

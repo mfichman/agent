@@ -1,4 +1,5 @@
 use super::*;
+use super::{fs, process};
 use crate::store::SqliteMemory;
 
 #[test]
@@ -22,7 +23,7 @@ fn run_scrubs_api_key_env_but_preserves_path() -> Result<()> {
     return Ok(());
 
     std::env::set_var("AGENT_TEST_SENTINEL_API_KEY", "sentinel-secret-xyz");
-    let output = run(Path::new("."), program, &args, 10, &AtomicBool::new(false));
+    let output = process::run(Path::new("."), program, &args, 10, &AtomicBool::new(false));
     std::env::remove_var("AGENT_TEST_SENTINEL_API_KEY");
     let output = output?;
     let parsed: Value = serde_json::from_str(&output)?;
@@ -154,17 +155,17 @@ fn read_file_budget_applies_to_explicit_counts_and_resumes_on_whole_lines() -> R
     let expected = |range: std::ops::RangeInclusive<usize>| -> String {
         range.map(|i| format!("{i}: {line}\n")).collect()
     };
-    assert!(page.len() <= READ_FILE_DEFAULT_BYTES);
+    assert!(page.len() <= fs::READ_FILE_DEFAULT_BYTES);
     assert_eq!(
         page,
         expected(3..=15) + "[read_file byte limit; continue with start_line=16, line_count=35]\n"
     );
-    let rest = read(json!({"path":"a.txt","start_line":16,"line_count":35,"max_bytes":READ_FILE_MAX_BYTES}))?;
+    let rest = read(json!({"path":"a.txt","start_line":16,"line_count":35,"max_bytes":fs::READ_FILE_MAX_BYTES}))?;
     assert_eq!(rest, expected(16..=50));
-    let all = read(json!({"path":"a.txt","start_line":3,"line_count":48,"max_bytes":READ_FILE_MAX_BYTES}))?;
+    let all = read(json!({"path":"a.txt","start_line":3,"line_count":48,"max_bytes":fs::READ_FILE_MAX_BYTES}))?;
     assert_eq!(all, expected(3..=50));
-    let capped = read(json!({"path":"a.txt","line_count":70,"max_bytes":READ_FILE_MAX_BYTES}))?;
-    assert!(capped.len() <= READ_FILE_MAX_BYTES);
+    let capped = read(json!({"path":"a.txt","line_count":70,"max_bytes":fs::READ_FILE_MAX_BYTES}))?;
+    assert!(capped.len() <= fs::READ_FILE_MAX_BYTES);
     assert_eq!(
         capped,
         expected(1..=54) + "[read_file byte limit; continue with start_line=55, line_count=16]\n"
@@ -187,14 +188,14 @@ fn read_file_does_not_split_or_loop_on_oversized_lines() -> Result<()> {
     let line = "é".repeat(5000);
     let content = format!("first\n{line}\nlast");
     assert_eq!(
-        numbered_file_page(&content, 1, 3, READ_FILE_DEFAULT_BYTES)?,
+        fs::numbered_file_page(&content, 1, 3, fs::READ_FILE_DEFAULT_BYTES)?,
         "1: first\n[read_file byte limit; continue with start_line=2, line_count=2]\n"
     );
-    let error = numbered_file_page(&content, 2, 2, READ_FILE_DEFAULT_BYTES).unwrap_err().to_string();
+    let error = fs::numbered_file_page(&content, 2, 2, fs::READ_FILE_DEFAULT_BYTES).unwrap_err().to_string();
     assert!(error.contains("start_line=2, line_count=1, and max_bytes=10004"));
-    assert_eq!(numbered_file_page(&content, 2, 1, 10004)?, format!("2: {line}\n"));
-    assert_eq!(numbered_file_page(&content, 2, 3, READ_FILE_MAX_BYTES)?, format!("2: {line}\n3: last\n"));
-    let error = numbered_file_page(&"z".repeat(READ_FILE_MAX_BYTES), 1, 1, READ_FILE_MAX_BYTES)
+    assert_eq!(fs::numbered_file_page(&content, 2, 1, 10004)?, format!("2: {line}\n"));
+    assert_eq!(fs::numbered_file_page(&content, 2, 3, fs::READ_FILE_MAX_BYTES)?, format!("2: {line}\n3: last\n"));
+    let error = fs::numbered_file_page(&"z".repeat(fs::READ_FILE_MAX_BYTES), 1, 1, fs::READ_FILE_MAX_BYTES)
         .unwrap_err()
         .to_string();
     assert!(error.contains("Use run to inspect the line in smaller chunks"));
@@ -207,26 +208,26 @@ fn read_file_makes_room_for_footer_only_when_clipped() -> Result<()> {
     let b = "b".repeat(316);
     let c = "c".repeat(30);
     let content = format!("{a}\n{b}\n{c}");
-    assert_eq!(numbered_file_page(&content, 1, 2, 1024)?, format!("1: {a}\n2: {b}\n"));
+    assert_eq!(fs::numbered_file_page(&content, 1, 2, 1024)?, format!("1: {a}\n2: {b}\n"));
     assert_eq!(
-        numbered_file_page(&content, 1, 3, 1024)?,
+        fs::numbered_file_page(&content, 1, 3, 1024)?,
         format!("1: {a}\n[read_file byte limit; continue with start_line=2, line_count=2]\n")
     );
     let wide = "#".repeat(1020);
     let content = format!("{wide}\nnext");
-    let error = numbered_file_page(&content, 1, 2, 1024).unwrap_err().to_string();
+    let error = fs::numbered_file_page(&content, 1, 2, 1024).unwrap_err().to_string();
     assert!(error.contains("line_count=1, then resume at start_line=2, line_count=1"));
-    assert_eq!(numbered_file_page(&content, 1, 1, 1024)?, format!("1: {wide}\n"));
+    assert_eq!(fs::numbered_file_page(&content, 1, 1, 1024)?, format!("1: {wide}\n"));
     Ok(())
 }
 
 #[test]
 fn read_file_validates_the_byte_budget() -> Result<()> {
     let read_file_budget =
-        |args: &Value| max_bytes(args, READ_FILE_DEFAULT_BYTES, READ_FILE_MIN_BYTES, READ_FILE_MAX_BYTES);
-    assert_eq!(read_file_budget(&json!({}))?, READ_FILE_DEFAULT_BYTES);
-    assert_eq!(read_file_budget(&json!({"max_bytes":READ_FILE_MIN_BYTES}))?, READ_FILE_MIN_BYTES);
-    assert_eq!(read_file_budget(&json!({"max_bytes":READ_FILE_MAX_BYTES}))?, READ_FILE_MAX_BYTES);
+        |args: &Value| max_bytes(args, fs::READ_FILE_DEFAULT_BYTES, fs::READ_FILE_MIN_BYTES, fs::READ_FILE_MAX_BYTES);
+    assert_eq!(read_file_budget(&json!({}))?, fs::READ_FILE_DEFAULT_BYTES);
+    assert_eq!(read_file_budget(&json!({"max_bytes":fs::READ_FILE_MIN_BYTES}))?, fs::READ_FILE_MIN_BYTES);
+    assert_eq!(read_file_budget(&json!({"max_bytes":fs::READ_FILE_MAX_BYTES}))?, fs::READ_FILE_MAX_BYTES);
     for budget in [json!(1023), json!(32769), json!(null), json!("8192"), json!(-1), json!(8192.5)] {
         assert!(read_file_budget(&json!({"max_bytes":budget})).is_err());
     }
@@ -309,7 +310,7 @@ fn process_output_and_cancellation_are_bounded() -> Result<()> {
         ("powershell", vec!["-NoProfile".into(), "-Command".into(), "Write-Output hello".into()]);
     #[cfg(not(windows))]
     let (program, args) = ("sh", vec!["-c".into(), "printf hello".into()]);
-    let result: Value = serde_json::from_str(&run(dir.path(), program, &args, 10, &AtomicBool::new(false))?)?;
+    let result: Value = serde_json::from_str(&process::run(dir.path(), program, &args, 10, &AtomicBool::new(false))?)?;
     assert_eq!(result["exit_code"], 0);
     assert!(result["stdout"].as_str().unwrap().contains("hello"));
     #[cfg(windows)]
@@ -317,7 +318,7 @@ fn process_output_and_cancellation_are_bounded() -> Result<()> {
     #[cfg(not(windows))]
     let args = vec!["-c".into(), "sleep 30".into()];
     let start = Instant::now();
-    let result: Value = serde_json::from_str(&run(dir.path(), program, &args, 1, &AtomicBool::new(false))?)?;
+    let result: Value = serde_json::from_str(&process::run(dir.path(), program, &args, 1, &AtomicBool::new(false))?)?;
     assert_eq!(result["stopped"], true);
     assert!(start.elapsed() < Duration::from_secs(10));
     Ok(())

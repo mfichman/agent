@@ -11,18 +11,6 @@ pub trait Agent: Send {
     fn call(&mut self, request: &Request) -> Result<Response>;
 }
 
-/// The clients connected to the daemon, as the agent sees them: it can list them and ask them things.
-pub trait Clients: Send + Sync {
-    fn list(&self) -> Vec<ClientInfo>;
-    /// Sends a query to a client and waits for its answer, a timeout, or cancellation.
-    fn query(
-        &self,
-        client: &str,
-        request: ClientRequest,
-        cancelled: &std::sync::atomic::AtomicBool,
-    ) -> Result<ClientResponse>;
-}
-
 pub enum Action {
     Connect(String),
     Request(Request),

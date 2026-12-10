@@ -2,7 +2,7 @@
 //! thread activity dots, labels/formatting, and tool-group folding. Everything
 //! here depends only on protocol types, so it stays testable without GPUI.
 
-use crate::protocol::{Message, Overview, Thread};
+use crate::protocol::{Message, Overview, Request, Thread};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +102,75 @@ pub(super) fn completed_tool_groups(
             let count = turn[first..].iter().map(|message| message.calls.len()).sum();
             Some((start + first, count))
         })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DeleteTarget {
+    Project(i64),
+    Thread(i64),
+    ThreadsBelow(i64),
+}
+
+impl DeleteTarget {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::ThreadsBelow(_) => "Delete below",
+            _ => "Delete",
+        }
+    }
+
+    pub(super) fn request(self) -> Request {
+        match self {
+            Self::Project(project) => Request::DeleteProject { project },
+            Self::Thread(thread) => Request::DeleteThread { thread },
+            Self::ThreadsBelow(thread) => Request::DeleteThreadsBelow { thread },
+        }
+    }
+
+    /// The confirmation dialog's title and text, or `None` when there is nothing to delete
+    /// or a thread it would delete is running.
+    pub(super) fn confirmation(self, overview: &Overview) -> Option<(&'static str, String)> {
+        let count = |threads: Vec<&Thread>| {
+            let idle = threads.iter().all(|t| t.state != "running");
+            idle.then(|| {
+                if threads.len() == 1 {
+                    "1 thread".to_string()
+                } else {
+                    format!("{} threads", threads.len())
+                }
+            })
+        };
+        match self {
+            Self::Project(id) => {
+                let project = overview.projects.iter().find(|p| p.id == id)?;
+                let threads = count(overview.threads.iter().filter(|t| t.project == id).collect())?;
+                let text = format!(
+                    "Delete {} and its {threads}? The folder and the agent's memory are kept.",
+                    project.name
+                );
+                Some(("Delete project?", text))
+            }
+            Self::Thread(id) => {
+                let thread = overview.threads.iter().find(|t| t.id == id && t.state != "running")?;
+                let text =
+                    format!("Delete “{}” and its conversation history? This can’t be undone.", thread.title);
+                Some(("Delete thread?", text))
+            }
+            Self::ThreadsBelow(id) => {
+                let (anchor, below) = overview.threads_below(id)?;
+                let below: Vec<_> = below.collect();
+                if below.is_empty() {
+                    return None;
+                }
+                let threads = count(below)?;
+                let text = format!(
+                    "Delete {threads} below “{}”? This can’t be undone. The thread you chose will be kept.",
+                    anchor.title
+                );
+                Some(("Delete threads below?", text))
+            }
+        }
+    }
 }
 
 #[cfg(test)]

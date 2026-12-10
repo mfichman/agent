@@ -4,35 +4,10 @@ use super::Store;
 use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::sync::Mutex;
 use std::{
     path::Path,
     time::{Duration, Instant},
 };
-
-/// The agent's persistent memory, which it organizes with its own SQL.
-pub trait MemoryStore {
-    /// Runs a batch of statements in one transaction.
-    fn sql(&mut self, statements: &[String], max_bytes: usize) -> Result<Value>;
-}
-
-/// What the agent may read and do in the app's own state.
-pub trait AppState {
-    /// One read-only query over the public `app_` views.
-    fn query(&self, sql: &str, max_bytes: usize) -> Result<Value>;
-    /// Queues a message for another thread in the same project and returns its message ID.
-    fn send_thread_message(&self, sender: i64, recipient: i64, text: &str) -> Result<i64>;
-}
-
-impl AppState for Mutex<Store> {
-    fn query(&self, sql: &str, max_bytes: usize) -> Result<Value> {
-        crate::lock(self).query(sql, max_bytes)
-    }
-
-    fn send_thread_message(&self, sender: i64, recipient: i64, text: &str) -> Result<i64> {
-        crate::lock(self).send_thread_message(sender, recipient, text)
-    }
-}
 
 impl Store {
     /// Runs the agent's read-only `app_sql` query against a snapshot of the public views.
@@ -108,8 +83,8 @@ impl SqliteMemory {
     }
 }
 
-impl MemoryStore for SqliteMemory {
-    fn sql(&mut self, statements: &[String], max_bytes: usize) -> Result<Value> {
+impl SqliteMemory {
+    pub fn sql(&mut self, statements: &[String], max_bytes: usize) -> Result<Value> {
         if statements.is_empty() || statements.len() > 16 {
             bail!("Supply 1–16 SQL statements");
         }

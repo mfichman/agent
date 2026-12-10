@@ -71,8 +71,8 @@ impl ConnectedClients {
     }
 }
 
-impl crate::client::Clients for ConnectedClients {
-    fn list(&self) -> Vec<ClientInfo> {
+impl ConnectedClients {
+    pub fn list(&self) -> Vec<ClientInfo> {
         let sessions = crate::lock(&self.sessions);
         let mut infos: Vec<_> =
             sessions.values().filter(|s| s.seen.elapsed() < LEASE).map(|s| s.info.clone()).collect();
@@ -80,7 +80,7 @@ impl crate::client::Clients for ConnectedClients {
         infos
     }
 
-    fn query(&self, client: &str, request: ClientRequest, cancelled: &AtomicBool) -> Result<ClientResponse> {
+    pub fn query(&self, client: &str, request: ClientRequest, cancelled: &AtomicBool) -> Result<ClientResponse> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, reply) = mpsc::channel();
         {
