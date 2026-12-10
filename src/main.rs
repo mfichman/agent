@@ -1,5 +1,5 @@
 use ::agent::{
-    client::Agent,
+    session::Agent,
     protocol::{Request, Response},
     server::{self, Config, Server},
     store::Store,

@@ -18,7 +18,7 @@ pub enum Api {
 }
 
 /// A model provider: where its API lives and which variable holds its key.
-pub struct Provider {
+pub struct ProviderConfig {
     /// The provider's name in models.dev metadata and in model names such as `openai/gpt-6.2-sol`.
     pub id: &'static str,
     pub name: &'static str,
@@ -28,7 +28,7 @@ pub struct Provider {
 }
 
 #[rustfmt::skip]
-pub const PROVIDERS: [Provider; 8] = [
+pub const PROVIDERS: [ProviderConfig; 8] = [
     p("openai",     "OpenAI",    Api::Responses, "OPENAI_API_KEY",    "https://api.openai.com/v1/responses"),
     p("anthropic",  "Anthropic", Api::Anthropic, "ANTHROPIC_API_KEY", "https://api.anthropic.com/v1/messages"),
     p("google",     "Google",    Api::Gemini,    "GEMINI_API_KEY",    "https://generativelanguage.googleapis.com/v1beta/interactions"),
@@ -45,8 +45,8 @@ const fn p(
     api: Api,
     key_env: &'static str,
     endpoint: &'static str,
-) -> Provider {
-    Provider { id, name, api, endpoint, key_env }
+) -> ProviderConfig {
+    ProviderConfig { id, name, api, endpoint, key_env }
 }
 
 /// A discovered model. Its name is `provider/model-id`.
@@ -73,7 +73,7 @@ pub struct LongContext {
 }
 
 impl Model {
-    pub fn provider(&self) -> &'static Provider {
+    pub fn provider(&self) -> &'static ProviderConfig {
         PROVIDERS.iter().find(|p| p.id == self.provider).unwrap_or(&PROVIDERS[0])
     }
 
@@ -336,7 +336,7 @@ impl ModelProvider for HttpModel {
 }
 
 pub(crate) fn authorize(
-    provider: &Provider,
+    provider: &ProviderConfig,
     request: reqwest::blocking::RequestBuilder,
     key: &str,
 ) -> reqwest::blocking::RequestBuilder {

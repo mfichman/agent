@@ -1,13 +1,13 @@
 //! The desktop and browser workbench, built with GPUI (Zed's UI framework) and gpui-component.
 //!
 use crate::{
-    client::{Action, Event, Incoming},
+    session::{Action, Event, Incoming},
     protocol::*,
 };
 use futures::{channel::mpsc::UnboundedReceiver, StreamExt};
 #[cfg(not(target_arch = "wasm32"))]
 use {
-    crate::client::{self, Agent},
+    crate::session::{self, Agent},
     anyhow::Result,
 };
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
@@ -716,7 +716,7 @@ fn semibold() -> gpui::FontWeight {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(profile: String, connect: impl Fn(&str) -> Result<Box<dyn Agent>> + Send + 'static) -> Result<()> {
     let (inbox, incoming) = futures::channel::mpsc::unbounded();
-    let actions = client::spawn(connect, workbench_capabilities(), move |message| {
+    let actions = session::spawn(connect, workbench_capabilities(), move |message| {
         let _ = inbox.unbounded_send(message);
     });
     if !profile.trim().is_empty() {

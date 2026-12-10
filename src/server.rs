@@ -113,7 +113,7 @@ impl Server {
                 let store = lock(&self.store);
                 let settings = lock(&self.settings);
                 let models = settings.models.iter().filter(|m| settings.model(&m.name).is_some());
-                let providers = PROVIDERS.iter().map(|p| Provider {
+                let providers = PROVIDERS.iter().map(|p| ProviderStatus {
                     name: p.name.into(),
                     key_env: p.key_env.into(),
                     source: if settings.keys.contains_key(p.key_env) {

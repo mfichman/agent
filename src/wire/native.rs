@@ -1,6 +1,6 @@
 use super::{reply, request, Identity, MAX_MESSAGE};
 use crate::{
-    client::Agent,
+    session::Agent,
     protocol::{Request, Response},
 };
 use anyhow::{bail, Context, Result};

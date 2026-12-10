@@ -162,7 +162,7 @@ pub struct Overview {
     pub models: Vec<ModelInfo>,
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
-    pub providers: Vec<Provider>,
+    pub providers: Vec<ProviderStatus>,
 }
 
 impl Overview {
@@ -176,7 +176,7 @@ impl Overview {
 
 /// A model provider and where its key comes from. The key itself never leaves the daemon.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Provider {
+pub struct ProviderStatus {
     pub name: String,
     pub key_env: String,
     /// "saved" (entered in settings), "environment" (set on the daemon), or "" (no key).

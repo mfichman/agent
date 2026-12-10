@@ -1,5 +1,5 @@
 //! Model discovery: provider model lists plus public models.dev capability and price metadata.
-use crate::model::{authorize, Api, LongContext, Model, Provider, Rates, PROVIDERS};
+use crate::model::{authorize, Api, LongContext, Model, ProviderConfig, Rates, PROVIDERS};
 use anyhow::{bail, Context, Result};
 use reqwest::{blocking::Client, Url};
 use serde_json::Value;
@@ -52,7 +52,7 @@ fn read_json(response: reqwest::blocking::Response) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn list(http: &Client, provider: &Provider, key: &str) -> Result<Vec<Value>> {
+fn list(http: &Client, provider: &ProviderConfig, key: &str) -> Result<Vec<Value>> {
     let base = provider.endpoint.rsplit_once('/').context("Cannot determine model-list endpoint")?.0;
     let base = base.strip_suffix("/chat").unwrap_or(base);
     let mut url = Url::parse(&format!("{base}/models"))?;
@@ -92,7 +92,7 @@ fn list(http: &Client, provider: &Provider, key: &str) -> Result<Vec<Value>> {
 }
 
 /// A model from a provider's list, if it can chat with tools.
-fn discovered(provider: &Provider, entry: &Value, metadata: &Value) -> Option<Model> {
+fn discovered(provider: &ProviderConfig, entry: &Value, metadata: &Value) -> Option<Model> {
     let id = entry["id"].as_str().or_else(|| entry["name"].as_str())?;
     let id = id.strip_prefix("models/").unwrap_or(id);
     let meta = &metadata[id];

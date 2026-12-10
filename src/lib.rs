@@ -1,4 +1,4 @@
-pub mod client;
+pub mod session;
 pub mod protocol;
 pub mod wire;
 

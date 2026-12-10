@@ -2,7 +2,7 @@
 //! without a daemon, keys or model calls: `cargo run --example ui_preview`.
 //! Pass `running` to show a run in progress, `unread` for a background completion, or
 //! `question` or `approval` to show a pending client request.
-use ::agent::{client::Agent, protocol::*, ui};
+use ::agent::{session::Agent, protocol::*, ui};
 use anyhow::Result;
 use serde_json::json;
 use std::{

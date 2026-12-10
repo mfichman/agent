@@ -5,7 +5,7 @@ use std::{
     net::TcpListener,
 };
 
-fn provider(id: &str) -> &'static Provider {
+fn provider(id: &str) -> &'static ProviderConfig {
     PROVIDERS.iter().find(|p| p.id == id).unwrap()
 }
 
@@ -88,7 +88,7 @@ fn provider_lists_follow_pagination_for_all_api_formats() -> Result<()> {
             Api::Gemini => "/interactions",
         };
         let endpoint: &'static str = Box::leak(format!("http://{address}/v1{path}").into_boxed_str());
-        let provider = Provider { id: "test", name: "Test", api, endpoint, key_env: "TEST_API_KEY" };
+        let provider = ProviderConfig { id: "test", name: "Test", api, endpoint, key_env: "TEST_API_KEY" };
         let models = list(&Client::builder().timeout(Duration::from_secs(5)).build()?, &provider, "key")?;
         assert_eq!(models.len(), 2);
         worker.join().unwrap()?;
