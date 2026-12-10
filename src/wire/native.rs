@@ -100,6 +100,7 @@ struct RemoteStream {
     backoff: Duration,
     /// The snapshot read during the subscribe handshake, delivered first.
     buffered: Option<ServerEvent>,
+    refresh: bool,
 }
 
 impl RemoteStream {
@@ -138,6 +139,9 @@ impl EventSource for RemoteStream {
         if let Some(event) = self.buffered.take() {
             return Some(event);
         }
+        if std::mem::take(&mut self.refresh) {
+            return Some(ServerEvent::Changed);
+        }
         loop {
             if self.ws.is_none() {
                 if !self.backoff.is_zero() {
@@ -151,6 +155,9 @@ impl EventSource for RemoteStream {
                     }
                     continue;
                 }
+                // Changes during the outage may have happened before this stream registered.
+                self.refresh = true;
+                return self.buffered.take();
             }
             let event = {
                 let ws = self.ws.as_mut().unwrap();
@@ -187,6 +194,7 @@ impl Agent for RemoteAgent {
             ws: None,
             backoff: Duration::ZERO,
             buffered: None,
+            refresh: false,
         };
         // Connect now, so presence is registered before the session reports
         // connected; later drops reconnect inside the reader thread.

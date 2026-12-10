@@ -6,13 +6,17 @@ use ::agent::{
     wire::{Identity, RemoteAgent},
 };
 use anyhow::{bail, ensure, Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+mod supervisor;
 
 const USAGE: &str = "agent [ui [DATA]]
 agent init DATA
 agent pair [DATA [NAME]] [--output FILE.toml]
 agent revoke DATA NAME
 agent serve [DATA]
+agent restart [DATA [daemon|ui|all]]
+agent stop [DATA]
 agent list CLIENT.toml
 agent project CLIENT.toml NAME PATH_ON_DAEMON
 agent delete-project CLIENT.toml PROJECT_ID
@@ -34,7 +38,7 @@ fn main() -> Result<()> {
     let directory = Path::new(args.get(1).map_or("data", String::as_str));
     let request = match args.first().map_or(default_command, String::as_str) {
         #[cfg(feature = "ui")]
-        "ui" => return run_ui(directory),
+        "ui" => return supervisor::open_window(directory),
         "init" => {
             server::init(Path::new(arg(1)?))?;
             println!(
@@ -49,9 +53,28 @@ fn main() -> Result<()> {
             println!("Device revoked.");
             return Ok(());
         }
-        "serve" => {
-            let (directory, config) = load_daemon(directory)?;
-            return Server::new(directory, config)?.serve();
+        "serve" => return supervisor::serve(directory),
+        "restart" => return supervisor::restart(directory, args.get(2).map_or("all", String::as_str)),
+        "stop" => return supervisor::stop(directory),
+        "--supervisor" => return supervisor::background(directory),
+        "--worker-daemon" => {
+            supervisor::watch_parent();
+            let _lock = supervisor::lock_daemon(directory)?;
+            if !directory.join("config.toml").is_file() {
+                server::init(directory)?;
+            }
+            return Server::start(directory.into(), Config::load(directory)?, || {
+                supervisor::daemon_ready(directory)
+            });
+        }
+        #[cfg(feature = "ui")]
+        "--worker-ui" => {
+            supervisor::watch_parent();
+            return run_ui(directory, arg(2)?.parse()?);
+        }
+        "--worker-version" => {
+            println!("agent-worker-1 {}", if cfg!(feature = "ui") { "ui" } else { "host" });
+            return Ok(());
         }
         "list" => Request::List,
         "project" => Request::CreateProject { name: arg(2)?.into(), path: arg(3)?.into() },
@@ -79,53 +102,15 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn load_daemon(directory: &Path) -> Result<(PathBuf, Config)> {
-    if !directory.join("config.toml").is_file() {
-        server::init(directory)?;
-    }
-    let directory = std::fs::canonicalize(directory)?;
-    let config = Config::load(&directory)?;
-    Ok((directory, config))
-}
-
-/// Opens the window, starting the daemon in this process unless one is already listening.
 #[cfg(feature = "ui")]
-fn run_ui(directory: &Path) -> Result<()> {
-    use std::{net::TcpStream, sync::mpsc, time::Duration};
-
-    let (directory, config) = load_daemon(directory)?;
+fn run_ui(directory: &Path, window: usize) -> Result<()> {
+    let config = Config::load(directory)?;
     let address = config.local_address();
-    let identity = server::local_identity(&directory, &config.url)?;
-    let listening = TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok();
-    if !listening {
-        // The daemon signals readiness once its listeners are bound; no probing.
-        let (startup, ready) = mpsc::channel::<Result<(), String>>();
-        let daemon = Server::new(directory, config)?;
-        std::thread::spawn(move || {
-            let signal = startup.clone();
-            let result = daemon.serve_ready(move || {
-                let _ = signal.send(Ok(()));
-            });
-            let _ = startup.send(Err(format!("{result:#}")));
-        });
-        match ready.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => bail!("Cannot start daemon: {error}"),
-            Err(_) => bail!("The daemon did not become ready"),
-        }
-    }
+    let identity = server::local_window_identity(directory, &config.url, window)?;
     // Dial the local listener, while checking its certificate against the configured hostname.
-    let connect =
-        move |identity| -> Result<RemoteAgent> { Ok(RemoteAgent::new(identity)?.connect_at(address)) };
-    if listening {
-        let mut agent = connect(identity.clone())?;
-        if !matches!(agent.call(&Request::List), Ok(Response::Overview(_))) {
-            bail!("Something is listening on {address}, but the daemon could not authenticate the local UI");
-        }
-    }
     ::agent::ui::run(toml::to_string(&identity)?, move |profile| {
-        Ok(Box::new(connect(Identity::parse(profile)?)?))
-    });
+        Ok(Box::new(RemoteAgent::new(Identity::parse(profile)?)?.connect_at(address)))
+    })
 }
 
 fn pair(args: &[String]) -> Result<()> {

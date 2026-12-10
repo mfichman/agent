@@ -663,7 +663,11 @@ impl Store {
     }
 
     pub fn local_desktop(&self) -> Result<(String, Vec<u8>)> {
-        Ok(self.0.query_row("SELECT id,psk FROM paired_devices WHERE name='local-desktop'", [], |row| {
+        self.device_named("local-desktop")
+    }
+
+    pub(crate) fn device_named(&self, name: &str) -> Result<(String, Vec<u8>)> {
+        Ok(self.0.query_row("SELECT id,psk FROM paired_devices WHERE name=?1", [name], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?)
     }

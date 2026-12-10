@@ -30,9 +30,11 @@ run_budget_nanousd = 5_000_000_000           # $5 per run
 
 Put the certificate and key where `cert` and `key` point, then start the app. It stores the local desktop's pairing in the daemon database. Enter API keys in **Settings**.
 
-Use `agent ui [DATA]` to open the desktop UI and start the daemon if needed, or `agent serve [DATA]` to run it headless.
+Use `agent ui [DATA]` to open a desktop window. The supervisor runs one daemon per data directory and connects each window to it. `agent serve [DATA]` starts the supervisor in the foreground for headless use. Closing desktop windows leaves the daemon running. Use `agent stop [DATA]` to stop it and close its windows.
 
-On Windows, `start.ps1` rebuilds the optimized, compressed browser bundle, then links it into a release build of `agent.exe` and runs `agent.exe ui data`. Run it with `powershell -ExecutionPolicy Bypass -File start.ps1`, or append `-BuildOnly` to create the executable without opening the app. A daemon started by the UI runs in the same process and ends when that window closes. The UI reuses an already running headless daemon.
+To update a running app, run `agent restart DATA all` from the rebuilt executable. Use `daemon` to restart just the daemon or `ui` to reopen the current desktop windows. Open windows reconnect after a daemon-only restart. The supervisor stages the new executable under `DATA/.supervisor`, so a desktop launch leaves the original executable available for rebuilding or replacement. For a foreground `serve` on Windows, build the update at a separate path and run `restart` from there.
+
+On Windows, `powershell -ExecutionPolicy Bypass -File start.ps1` rebuilds the compressed browser bundle, links it into a release build of `agent.exe`, and opens a window. Append `-BuildOnly` to build without launching, or `-Restart daemon`, `-Restart ui`, or `-Restart all` to apply the build to an already running app. The desktop supervisor logs to `data/.supervisor/supervisor.log`.
 
 Project tabs sit above the conversation pane. The left sidebar starts directly below the title bar and shows only the selected project's chats. Each tab opens its latest chat on the first visit and remembers the last chat you opened and your unsent draft while the window is open. Clipmaxxer 9000 names a new chat after its first message. The window follows the OS light or dark theme. Amber marks only work in progress and questions waiting for you. Tool runs appear individually while the agent is working. When the turn ends, they fold into a single summary you can expand. Select any individual run to see its input and output.
 

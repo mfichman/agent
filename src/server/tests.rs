@@ -11,6 +11,9 @@ fn native_ui_keeps_its_key_in_the_daemon_store_and_rekeys_after_revocation() -> 
     let address = "wss://agent.example:8443/rpc";
     let first = local_identity(dir.path(), address)?;
     assert_eq!(first.key, local_identity(dir.path(), address)?.key);
+    let second = local_window_identity(dir.path(), address, 2)?;
+    assert_ne!(first.device, second.device);
+    assert_eq!(second.key, local_window_identity(dir.path(), address, 2)?.key);
     assert!(!dir.path().join("client.toml").exists());
     assert!(Store::open(dir.path())?.revoke_device("local-desktop")?);
     assert_ne!(first.key, local_identity(dir.path(), address)?.key);

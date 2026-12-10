@@ -87,14 +87,19 @@ pub fn init(directory: &Path) -> Result<()> {
 }
 
 pub fn local_identity(directory: &Path, address: &str) -> Result<Identity> {
+    local_window_identity(directory, address, 1)
+}
+
+pub fn local_window_identity(directory: &Path, address: &str, window: usize) -> Result<Identity> {
+    let name = if window == 1 { "local-desktop".into() } else { format!("local-desktop-{window}") };
     private_directory(directory)?;
     let mut store = Store::open(directory)?;
     let identity = Identity::generate(address)?;
-    // Another UI process may pair the local desktop first; then this keeps its key.
+    // Reuse the key for this window slot across restarts.
     let tx = store.transaction()?;
-    Store::add_device(&tx, "local-desktop", &identity.device, &identity.key_bytes())?;
+    Store::add_device(&tx, &name, &identity.device, &identity.key_bytes())?;
     tx.commit()?;
-    let (id, key) = store.local_desktop()?;
+    let (id, key) = store.device_named(&name)?;
     Identity::stored(address, id, &key)
 }
 

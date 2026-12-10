@@ -2,7 +2,7 @@
 mod common;
 use agent::{
     model::PROVIDERS,
-    protocol::{Request, Response},
+    protocol::{Request, Response, ServerEvent},
     server::Config,
     session::Agent,
     wire::{Identity, RemoteAgent},
@@ -104,6 +104,14 @@ fn daemon_serves_the_app_and_paired_rpc_over_tls_on_every_listener() -> Result<(
         .build()?;
     let primary = addresses.recv_timeout(Duration::from_secs(10))?;
     let extra = addresses.recv_timeout(Duration::from_secs(10))?;
+    // Preserve the endpoint across restart so the original stream must reconnect to it.
+    config.listen = vec![primary, extra];
+    std::fs::write(data.path().join("config.toml"), toml::to_string(&config)?)?;
+    let run =
+        |command: &str| Command::new(env!("CARGO_BIN_EXE_agent")).arg(command).arg(data.path()).output();
+    let duplicate = run("serve")?;
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already running"));
     assert_ne!(primary, extra);
     for address in [primary, extra] {
         let page = http.get(format!("https://{address}/")).send()?;
@@ -123,7 +131,30 @@ fn daemon_serves_the_app_and_paired_rpc_over_tls_on_every_listener() -> Result<(
             RemoteAgent::new(Identity::parse(&forged)?)?.trusting(tls.clone()).connect_at(address);
         assert!(forged.call(&Request::List).is_err(), "A wrong key must be refused");
     }
-    drop(daemon);
+    let profile = Identity::load(&data.path().join("native.toml"))?;
+    let mut client = RemoteAgent::new(profile.clone())?.trusting(tls.clone()).connect_at(primary);
+    let mut events = client.subscribe("test", &[])?;
+    assert!(matches!(events.next_event(), Some(ServerEvent::Snapshot(_))));
+
+    let candidate = data.path().join(format!("updated-agent{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_agent"), &candidate)?;
+    let restart = Command::new(&candidate).arg("restart").arg(data.path()).arg("daemon").output()?;
+    assert!(restart.status.success(), "{}", String::from_utf8_lossy(&restart.stderr));
+    assert_eq!(addresses.recv_timeout(Duration::from_secs(10))?, primary);
+    assert_eq!(addresses.recv_timeout(Duration::from_secs(10))?, extra);
+    let (send, received) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(events.next_event());
+        let _ = send.send(events.next_event());
+    });
+    assert!(matches!(received.recv_timeout(Duration::from_secs(10))?, Some(ServerEvent::Snapshot(_))));
+    assert!(matches!(received.recv_timeout(Duration::from_secs(10))?, Some(ServerEvent::Changed)));
+    assert!(matches!(client.call(&Request::List)?, Response::Overview(_)));
+
+    let stop = run("stop")?;
+    assert!(stop.status.success(), "{}", String::from_utf8_lossy(&stop.stderr));
+    assert!(daemon.0.wait()?.success());
+    assert!(http.get(format!("https://{primary}/")).send().is_err());
     reader.join().expect("Reading daemon output panicked");
     Ok(())
 }

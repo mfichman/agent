@@ -11,7 +11,7 @@ use std::{
     collections::BTreeMap,
     fs,
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
@@ -24,7 +24,7 @@ mod setup;
 mod transport;
 mod web;
 
-pub use setup::{init, local_identity, pair, secret, Config, Pairing};
+pub use setup::{init, local_identity, local_window_identity, pair, secret, Config, Pairing};
 pub use transport::tls_config;
 use transport::Connection;
 
@@ -365,33 +365,45 @@ impl Server {
         Ok(())
     }
 
+    /// Binds before opening the store and resuming work, so a failed bind has no side effects.
+    pub fn start(directory: PathBuf, config: Config, ready: impl FnOnce() -> Result<()>) -> Result<()> {
+        let (tls, listeners) = Self::bind(&directory, &config)?;
+        Self::new(directory, config)?.serve_bound(tls, listeners, ready)
+    }
+
     pub fn serve(self: Arc<Self>) -> Result<()> {
-        self.serve_inner(None)
+        self.serve_ready(|| {})
     }
 
     /// Like `serve`, but invokes `ready` once every listener is bound.
-    pub fn serve_ready(self: Arc<Self>, ready: impl FnOnce() + Send + 'static) -> Result<()> {
-        self.serve_inner(Some(Box::new(ready)))
+    pub fn serve_ready(self: Arc<Self>, ready: impl FnOnce()) -> Result<()> {
+        let (tls, listeners) = Self::bind(&self.directory, &self.config)?;
+        self.serve_bound(tls, listeners, || {
+            ready();
+            Ok(())
+        })
     }
 
-    fn serve_inner(self: Arc<Self>, ready: Option<Box<dyn FnOnce() + Send>>) -> Result<()> {
-        let tls = transport::tls_config(
-            &self.directory.join(&self.config.cert),
-            &self.directory.join(&self.config.key),
-        )?;
-        // Bind every listener before announcing that the daemon is ready.
-        let listeners = self
-            .config
+    fn bind(directory: &Path, config: &Config) -> Result<(Arc<rustls::ServerConfig>, Vec<TcpListener>)> {
+        let tls = transport::tls_config(&directory.join(&config.cert), &directory.join(&config.key))?;
+        let listeners = config
             .listen
             .iter()
             .map(|address| TcpListener::bind(address).with_context(|| format!("Cannot listen on {address}")))
             .collect::<Result<Vec<_>>>()?;
+        Ok((tls, listeners))
+    }
+
+    fn serve_bound(
+        self: Arc<Self>,
+        tls: Arc<rustls::ServerConfig>,
+        listeners: Vec<TcpListener>,
+        ready: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         for listener in &listeners {
             println!("Listening on https://{}/ (RPC at /rpc)", listener.local_addr()?);
         }
-        if let Some(ready) = ready {
-            ready();
-        }
+        ready()?;
         let weak = Arc::downgrade(&self);
         std::thread::spawn(move || {
             while let Some(server) = weak.upgrade() {
