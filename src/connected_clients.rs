@@ -29,6 +29,23 @@ struct Session {
 const LEASE: Duration = Duration::from_secs(10);
 
 impl ConnectedClients {
+    /// The daemon-assigned role of a connected device, if it is currently connected.
+    pub fn role(&self, id: &str) -> Result<DeviceRole> {
+        let clients = self.0.lock().map_err(|_| anyhow::anyhow!("Client registry lock poisoned"))?;
+        let client = clients.get(id).context("Client not connected")?;
+        let state = client.state.lock().map_err(|_| anyhow::anyhow!("Client session lock poisoned"))?;
+        if state.seen.elapsed() >= LEASE {
+            bail!("Client disconnected");
+        }
+        Ok(state.info.role)
+    }
+
+    /// Whether a connected device may issue `request` under its assigned role. Unknown or
+    /// disconnected devices may issue nothing.
+    pub fn allows(&self, id: &str, request: &Request) -> bool {
+        self.role(id).is_ok_and(|role| role.allows(request.required_role()))
+    }
+
     pub fn poll(&self, info: ClientInfo, replies: Vec<ClientReply>) -> Result<Vec<ClientQuery>> {
         if info.platform.len() > 64
             || info.capabilities.len() > 16
@@ -145,6 +162,7 @@ mod tests {
             name: id.into(),
             platform: "test".into(),
             capabilities: vec!["state".into(), "ask".into()],
+            role: DeviceRole::Full,
         }
     }
 
@@ -209,6 +227,25 @@ mod tests {
         assert!(clients.list()?.is_empty());
         assert!(clients.get("a").is_err());
         assert!(client.query(&ClientRequest::State, &AtomicBool::new(false)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn device_roles_gate_requests() -> Result<()> {
+        let clients = ConnectedClients::default();
+        let mut read_only = info("ro");
+        read_only.role = DeviceRole::ReadOnly;
+        clients.poll(read_only, vec![])?;
+        assert_eq!(clients.role("ro")?, DeviceRole::ReadOnly);
+        // Read-only requests are allowed; mutating ones (incl. saving API keys) are not.
+        assert!(clients.allows("ro", &Request::List));
+        assert!(clients.allows("ro", &Request::Open { thread: 1 }));
+        assert!(clients.allows("ro", &Request::GetAttachment { thread: 1, attachment: 1 }));
+        assert!(!clients.allows("ro", &Request::Send { thread: 1, text: "hi".into() }));
+        assert!(!clients.allows("ro", &Request::SetKey { key_env: "OPENAI_API_KEY".into(), key: "x".into() }));
+        assert!(!clients.allows("ro", &Request::DeleteThread { thread: 1 }));
+        assert!(!clients.allows("unknown", &Request::List));
+        assert!(clients.role("unknown").is_err());
         Ok(())
     }
 

@@ -17,5 +17,8 @@ pub mod server;
 pub mod store;
 #[cfg(feature = "host")]
 pub mod tools;
+
+#[cfg(feature = "host")]
+pub mod secrets;
 #[cfg(feature = "ui")]
 pub mod ui;

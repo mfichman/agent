@@ -12,7 +12,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs,
     io::Write,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
@@ -24,9 +24,12 @@ use std::{
     time::Duration,
 };
 
+mod scheduler;
 mod transport;
 mod web;
 
+pub(crate) use scheduler::lock;
+use scheduler::RunScheduler;
 use transport::Connection;
 pub use transport::HttpsConfig;
 
@@ -165,6 +168,7 @@ pub fn local_identity(directory: &Path, address: &str) -> Result<Identity> {
         .optional()?;
     if let Some((id, key)) = saved {
         let id = BASE64.decode(id)?.try_into().map_err(|_| anyhow::anyhow!("Invalid local device ID"))?;
+        let key = store.open_sealed_or_raw(&key);
         let key = key.try_into().map_err(|_| anyhow::anyhow!("Invalid local device key"))?;
         return Identity::new(address, &id, &key);
     }
@@ -173,9 +177,10 @@ pub fn local_identity(directory: &Path, address: &str) -> Result<Identity> {
     getrandom::fill(&mut id)?;
     getrandom::fill(&mut key)?;
     let identity = Identity::new(address, &id, &key)?;
+    let sealed_key = store.seal_bytes(&key)?;
     let inserted = store.0.execute(
         "INSERT INTO paired_devices(name,id,psk) VALUES ('local-desktop',?1,?2) ON CONFLICT(name) DO NOTHING",
-        rusqlite::params![wire::device_label(&id), key.as_slice()],
+        rusqlite::params![wire::device_label(&id), sealed_key.as_slice()],
     )?;
     if inserted != 0 {
         return Ok(identity);
@@ -243,6 +248,7 @@ pub fn pair(
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     }
     let mut store = Store::open(directory)?;
+    let sealed_key = store.seal_bytes(&key)?;
     let tx = store.0.transaction()?;
     let base = if output.is_some() { "desktop" } else { "browser" };
     let id = wire::device_label(&id);
@@ -255,7 +261,7 @@ pub fn pair(
         };
         let inserted = tx.execute(
             "INSERT INTO paired_devices(name,id,psk) VALUES (?1,?2,?3) ON CONFLICT(name) DO NOTHING",
-            rusqlite::params![candidate, id, key.as_slice()],
+            rusqlite::params![candidate, id, sealed_key.as_slice()],
         )?;
         if inserted != 0 {
             break candidate;
@@ -282,7 +288,9 @@ pub struct Server {
     pub directory: PathBuf,
     pub config: Config,
     web: Option<web::WebRoot>,
-    runs: Mutex<HashMap<i64, Arc<AtomicBool>>>,
+    /// The one shared store, opened once at startup instead of per request.
+    store: Arc<Mutex<Store>>,
+    scheduler: RunScheduler,
     models: Mutex<Vec<Model>>,
     /// API keys saved from settings, by environment variable name.
     keys: Mutex<std::collections::BTreeMap<String, String>>,
@@ -310,22 +318,23 @@ impl Server {
             directory,
             config,
             web,
-            runs: Mutex::new(HashMap::new()),
+            store: Arc::new(Mutex::new(store)),
+            scheduler: RunScheduler::new(),
             models: Mutex::new(models),
             clients: ConnectedClients::default(),
         }))
     }
 
     pub fn handle(self: &Arc<Self>, request: Request) -> Result<Response> {
-        let mut store = Store::open(&self.directory)?;
         match request {
             Request::PollClient { .. } => bail!("Client polling requires an authenticated connection"),
             Request::List => {
                 // Each lock is let go before the next is taken: a guard held in a field of the
                 // struct literal below would last until the end of the whole statement.
-                let (models, fallback) = {
-                    let models = self.models.lock().unwrap();
-                    let order = self.fallback.lock().unwrap();
+                let (models, fallback, projects, threads) = {
+                    let store = self.lock_store();
+                    let models = lock(&self.models);
+                    let order = lock(&self.fallback);
                     // Only models whose provider has a key can run, so only those are offered.
                     let usable = models
                         .iter()
@@ -337,104 +346,114 @@ impl Server {
                         .filter_map(|name| models.iter().find(|m| m.name == *name))
                         .map(Model::info)
                         .collect();
-                    (usable, fallback)
+                    (usable, fallback, store.projects()?, store.threads()?)
                 };
                 Ok(Response::Overview(Overview {
                     models,
-                    projects: store.projects()?,
-                    threads: store.threads()?,
+                    projects,
+                    threads,
                     providers: self.providers(),
                     fallback,
                 }))
             }
             Request::SetFallback { order } => {
+                let store = self.lock_store();
                 let mut seen = HashSet::new();
-                let models = self.models.lock().unwrap();
+                let models = lock(&self.models);
                 if let Some(name) =
                     order.iter().find(|name| !seen.insert(*name) || !models.iter().any(|m| m.name == **name))
                 {
                     bail!("Fallback order repeats or names an unknown model profile: {name}");
                 }
                 store.set_fallback(&order)?;
-                *self.fallback.lock().unwrap() = order;
+                drop(models);
+                *lock(&self.fallback) = order;
                 Ok(Response::Ok)
             }
             Request::SetKey { key_env, key } => {
                 if !self.config.models.iter().any(|m| !m.key_env.is_empty() && m.key_env == key_env) {
                     bail!("Unknown provider key");
                 }
-                store.set_api_key(&key_env, &key)?;
-                *self.keys.lock().unwrap() = store.api_keys()?;
+                {
+                    let store = self.lock_store();
+                    store.set_api_key(&key_env, &key)?;
+                    *lock(&self.keys) = store.api_keys()?;
+                }
                 // Look up the new provider's models without waiting for the hourly refresh.
                 let server = self.clone();
                 std::thread::spawn(move || server.discover());
                 Ok(Response::Ok)
             }
             Request::CreateProject { name, path } => {
-                store.create_project(&name, &path)?;
+                self.lock_store().create_project(&name, &path)?;
                 Ok(Response::Ok)
             }
             Request::ListDirectory { path } => Ok(Response::Directory(list_directory(&path)?)),
             Request::DeleteProject { project } => {
                 // Holding the run lock keeps a chat in this project from starting meanwhile.
-                let _runs = self.runs.lock().map_err(|_| anyhow::anyhow!("Run lock poisoned"))?;
+                let _runs = self.scheduler.lock();
+                let mut store = self.lock_store();
                 store.delete_project(project)?;
                 Ok(Response::Ok)
             }
             Request::CreateThread { project, title, model } => {
-                if !self.models.lock().unwrap().iter().any(|m| m.name == model) {
+                let store = self.lock_store();
+                if !lock(&self.models).iter().any(|m| m.name == model) {
                     bail!("Unknown model profile");
                 }
                 let id = store.create_thread(project, &title, &model)?;
                 Ok(Response::Thread(store.view(id)?))
             }
             Request::DeleteThread { thread } => {
-                let runs = self.runs.lock().map_err(|_| anyhow::anyhow!("Run lock poisoned"))?;
+                let runs = self.scheduler.lock();
                 if runs.contains_key(&thread) {
                     bail!("Stop the thread before deleting it");
                 }
+                let mut store = self.lock_store();
                 store.delete_thread(thread)?;
                 Ok(Response::Ok)
             }
             Request::DeleteThreadsBelow { thread } => {
                 // Starting and finishing runs both take this lock, so the store's running-state
                 // check remains valid through deletion.
-                let _runs = self.runs.lock().map_err(|_| anyhow::anyhow!("Run lock poisoned"))?;
+                let _runs = self.scheduler.lock();
+                let mut store = self.lock_store();
                 store.delete_threads_below(thread)?;
                 Ok(Response::Ok)
             }
-            Request::Open { thread } => Ok(Response::Thread(store.view(thread)?)),
+            Request::Open { thread } => Ok(Response::Thread(self.lock_store().view(thread)?)),
             Request::GetAttachment { thread, attachment } => {
-                Ok(Response::Attachment(store.attachment(thread, attachment)?))
+                Ok(Response::Attachment(self.lock_store().attachment(thread, attachment)?))
             }
             Request::SetModel { thread, model } => {
-                if !self.models.lock().unwrap().iter().any(|m| m.name == model) {
+                let _runs = self.scheduler.lock();
+                let store = self.lock_store();
+                if !lock(&self.models).iter().any(|m| m.name == model) {
                     bail!("Unknown model profile");
                 }
-                let _runs = self.runs.lock().map_err(|_| anyhow::anyhow!("Run lock poisoned"))?;
                 store.set_model(thread, &model)?;
                 Ok(Response::Thread(store.view(thread)?))
             }
             Request::SetEffort { thread, effort } => {
-                let _runs = self.runs.lock().map_err(|_| anyhow::anyhow!("Run lock poisoned"))?;
+                let _runs = self.scheduler.lock();
+                let store = self.lock_store();
                 store.set_effort(thread, &effort)?;
                 Ok(Response::Thread(store.view(thread)?))
             }
             Request::Cancel { thread } => {
-                if let Some(cancel) =
-                    self.runs.lock().map_err(|_| anyhow::anyhow!("Run lock poisoned"))?.get(&thread)
-                {
+                if let Some(cancel) = self.scheduler.cancelled_flag(thread) {
                     cancel.store(true, Ordering::Relaxed);
                 }
                 Ok(Response::Ok)
             }
             Request::Send { thread, text } => {
-                let mut runs = self.runs.lock().map_err(|_| anyhow::anyhow!("Run lock poisoned"))?;
+                let mut runs = self.scheduler.lock();
+                let mut store = self.lock_store();
                 // A paused queue also takes new messages, but only ResumeQueue can restart it.
                 if runs.contains_key(&thread) || store.has_queued(thread)? {
                     store.enqueue(thread, &text)?;
                 } else {
-                    Self::check_run_capacity(runs.len())?;
+                    RunScheduler::ensure_capacity_locked(runs.len())?;
                     let (info, model) = self.thread_model(&store, thread)?;
                     store.start(thread, &text)?;
                     self.launch_turns(&mut runs, info, model);
@@ -442,14 +461,16 @@ impl Server {
                 Ok(Response::Ok)
             }
             Request::RemoveQueuedMessage { thread, message } => {
-                let _runs = self.runs.lock().map_err(|_| anyhow::anyhow!("Run lock poisoned"))?;
+                let _runs = self.scheduler.lock();
+                let store = self.lock_store();
                 store.remove_queued(thread, message)?;
                 Ok(Response::Ok)
             }
             Request::ResumeQueue { thread } => {
-                let mut runs = self.runs.lock().map_err(|_| anyhow::anyhow!("Run lock poisoned"))?;
+                let mut runs = self.scheduler.lock();
+                let mut store = self.lock_store();
                 if !runs.contains_key(&thread) && store.has_queued(thread)? {
-                    Self::check_run_capacity(runs.len())?;
+                    RunScheduler::ensure_capacity_locked(runs.len())?;
                     let (info, model) = self.thread_model(&store, thread)?;
                     store.start_next(thread)?;
                     self.launch_turns(&mut runs, info, model);
@@ -459,69 +480,14 @@ impl Server {
         }
     }
 
-    fn check_run_capacity(active: usize) -> Result<()> {
-        if active >= 4 {
-            bail!("At most four runs may execute at once");
-        }
-        Ok(())
-    }
-
     fn thread_model(&self, store: &Store, thread: i64) -> Result<(Thread, Model)> {
         let info = store.thread(thread)?;
-        let model = self
-            .models
-            .lock()
-            .unwrap()
+        let model = lock(&self.models)
             .iter()
             .find(|m| m.name == info.model)
             .context("Thread's model profile was removed")?
             .clone();
         Ok((info, model))
-    }
-
-    fn spawn_thread(self: &Arc<Self>, parent: i64, title: &str, task: Option<&str>) -> Result<i64> {
-        let mut runs = self.runs.lock().map_err(|_| anyhow::anyhow!("Run lock poisoned"))?;
-        let cancelled = runs.get(&parent).context("Parent thread is not running")?;
-        if cancelled.load(Ordering::Relaxed) {
-            bail!("Parent run cancelled");
-        }
-        let mut store = Store::open(&self.directory)?;
-        if task.is_some() {
-            Self::check_run_capacity(runs.len())?;
-            // Reload the parent: its run may have switched models since it started.
-            let (parent, model) = self.thread_model(&store, parent)?;
-            let child = store.create_delegated_thread(&parent, title, task)?;
-            let id = child.id;
-            self.launch_turns(&mut runs, child, model);
-            Ok(id)
-        } else {
-            let parent = store.thread(parent)?;
-            Ok(store.create_delegated_thread(&parent, title, None)?.id)
-        }
-    }
-
-    /// One worker owns this thread's run slot for as long as it keeps draining its queue.
-    fn launch_turns(
-        self: &Arc<Self>,
-        runs: &mut HashMap<i64, Arc<AtomicBool>>,
-        mut info: Thread,
-        mut model: Model,
-    ) {
-        let thread = info.id;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        runs.insert(thread, cancelled.clone());
-        let server = self.clone();
-        std::thread::spawn(move || loop {
-            let result = server.run_turn(&info, &model, &cancelled);
-            match server.complete_turn(thread, &cancelled, result) {
-                Ok(Some(next)) => (info, model) = next,
-                Ok(None) => break,
-                Err(error) => {
-                    eprintln!("Finishing thread {thread}: {error:#}");
-                    break;
-                }
-            }
-        });
     }
 
     fn run_turn(self: &Arc<Self>, info: &Thread, model: &Model, cancelled: &AtomicBool) -> Result<()> {
@@ -539,9 +505,9 @@ impl Server {
             if spawned.get() >= MAX_SPAWNED_THREADS_PER_TURN {
                 bail!("At most {MAX_SPAWNED_THREADS_PER_TURN} threads may be spawned per user turn");
             }
-            let id = self.spawn_thread(info.id, title, task)?;
+            let spawned_thread = self.spawn_thread_with_worktree(info.id, title, task)?;
             spawned.set(spawned.get() + 1);
-            Ok(id)
+            Ok(spawned_thread)
         };
         agent::run(
             &self.directory,
@@ -555,38 +521,9 @@ impl Server {
                 clients: &self.clients,
                 fallback: &fallback,
                 spawn_thread: Some(&spawn_thread),
+                store: self.store.clone(),
             },
         )
-    }
-
-    fn complete_turn(
-        &self,
-        thread: i64,
-        cancelled: &AtomicBool,
-        result: Result<()>,
-    ) -> Result<Option<(Thread, Model)>> {
-        // Serialize cancellation, new sends, and handoff so we never lose a queued message or start two workers.
-        let mut runs = self.runs.lock().map_err(|_| anyhow::anyhow!("Run lock poisoned"))?;
-        let next = (|| {
-            let store = Store::open(&self.directory)?;
-            let mut error = result.err().map(|e| format!("{e:#}"));
-            if error.is_none() && cancelled.load(Ordering::Relaxed) {
-                error = Some("Run cancelled".into());
-            }
-            let mut next = None;
-            if error.is_none() && store.has_queued(thread)? {
-                match self.thread_model(&store, thread) {
-                    Ok(model) => next = Some(model),
-                    Err(e) => error = Some(format!("Queue paused: {e:#}")),
-                }
-            }
-            store.finish_turn(thread, error.as_deref(), next.is_some())?;
-            Ok(next)
-        })();
-        if !matches!(next, Ok(Some(_))) {
-            runs.remove(&thread);
-        }
-        next
     }
 
     pub fn connection(self: &Arc<Self>, socket: TcpStream) -> Result<()> {
@@ -610,21 +547,29 @@ impl Server {
         let hello = wire::binary(&mut ws)?;
         let (id, hello) = wire::split_hello(&hello)?;
         let label = wire::device_label(id);
-        let store = Store::open(&self.directory)?;
-        let key = store.device_key(&label)?.context("Unknown or revoked device")?;
+        let key = {
+            let store = self.lock_store();
+            store.device_key(&label)?.context("Unknown or revoked device")?
+        };
         let (mut state, server_hello) = wire::respond(id, &key, hello)?;
         ws.send(tungstenite::Message::Binary(server_hello.into()))?;
         let packet: Packet<Request> = wire::open(&mut state, &wire::binary(&mut ws)?)?;
         // Only an authenticated, live session may dispatch a request. Recheck revocation after
         // reading the request so a connection paused at the handshake cannot bypass it.
-        let name = store.device_name(&label)?.context("Device was revoked")?;
+        // The role comes from the pairing record, never from the connecting client.
+        let (name, role) = {
+            let store = self.lock_store();
+            store.device_identity(&label)?.context("Device was revoked")?
+        };
         let reply = if packet.version != VERSION {
             Response::Error(format!("Expected protocol version {VERSION}"))
+        } else if !role.allows(packet.body.required_role()) {
+            Response::Error("This device is read-only and cannot issue mutating requests".into())
         } else {
             let result = match packet.body {
                 Request::PollClient { platform, capabilities, replies } => self
                     .clients
-                    .poll(ClientInfo { id: label, name, platform, capabilities }, replies)
+                    .poll(ClientInfo { id: label, name, platform, capabilities, role }, replies)
                     .map(Response::ClientQueries),
                 request => self.handle(request),
             };
@@ -638,7 +583,7 @@ impl Server {
 
     /// Providers named by the configured models, in config order, with where each key comes from.
     fn providers(&self) -> Vec<Provider> {
-        let saved = self.keys.lock().unwrap().clone();
+        let saved = lock(&self.keys).clone();
         let mut providers: Vec<Provider> = Vec::new();
         for model in self.config.models.iter().filter(|m| !m.key_env.is_empty()) {
             if providers.iter().any(|p| p.key_env == model.key_env) {
@@ -673,8 +618,8 @@ impl Server {
     /// not run out of credits, wrapping around to the start of the order.
     fn fallback(&self, current: &Model, exhausted: &HashSet<String>) -> Option<Model> {
         // Locks in the same order as everywhere else: models, then the fallback order.
-        let models = self.models.lock().unwrap();
-        let order = self.fallback.lock().unwrap();
+        let models = lock(&self.models);
+        let order = lock(&self.fallback);
         let start = order.iter().position(|name| *name == current.name).map_or(0, |at| at + 1);
         order[start..]
             .iter()
@@ -688,17 +633,17 @@ impl Server {
 
     /// A key saved in settings wins over the daemon's environment.
     fn key(&self, key_env: &str) -> Option<String> {
-        let saved = self.keys.lock().unwrap().get(key_env).cloned();
+        let saved = lock(&self.keys).get(key_env).cloned();
         saved.or_else(|| std::env::var(key_env).ok()).filter(|key| !key.trim().is_empty())
     }
 
     /// Refreshes the model list from providers that have keys.
     fn discover(&self) {
         let result = (|| -> Result<()> {
-            let previous = self.models.lock().unwrap().clone();
+            let previous = lock(&self.models).clone();
             let models = crate::catalog::refresh(&self.config.models, &previous, &|env| self.key(env))?;
-            Store::open(&self.directory)?.cache_models(&models)?;
-            *self.models.lock().unwrap() = models;
+            self.lock_store().cache_models(&models)?;
+            *lock(&self.models) = models;
             Ok(())
         })();
         if let Err(error) = result {
@@ -1019,7 +964,7 @@ mod tests {
         store.create_project("test", dir.path().to_str().unwrap())?;
         let parent = store.create_thread(1, "parent", "sol")?;
         store.start(parent, "Start another thread")?;
-        server.runs.lock().unwrap().insert(parent, Arc::new(AtomicBool::new(false)));
+        server.scheduler.insert(parent, Arc::new(AtomicBool::new(false)));
 
         assert!(server.spawn_thread(parent, "  ", None).is_err());
         assert!(server.spawn_thread(parent, &"x".repeat(257), None).is_err());
@@ -1028,7 +973,7 @@ mod tests {
         assert_eq!(store.threads()?.len(), 1);
         for _ in 0..3 {
             let id = store.create_thread(1, "other", "sol")?;
-            server.runs.lock().unwrap().insert(id, Arc::new(AtomicBool::new(false)));
+            server.scheduler.insert(id, Arc::new(AtomicBool::new(false)));
         }
         let error = server.spawn_thread(parent, "worker", Some("Do work")).unwrap_err();
         assert_eq!(error.to_string(), "At most four runs may execute at once");
@@ -1054,7 +999,7 @@ mod tests {
         store.start(thread, "Interrupted task")?;
         store.enqueue(thread, "Pending task")?;
         let server = Server::new(dir.path().into(), Config::load(dir.path())?)?;
-        assert!(server.runs.lock().unwrap().is_empty());
+        assert!(server.scheduler.is_empty());
         let view = store.view(thread)?;
         assert_eq!(view.thread.state, "stopped");
         assert_eq!(view.messages.len(), 2);
@@ -1070,10 +1015,9 @@ mod tests {
         init(dir.path())?;
         let server = Server::new(dir.path().into(), Config::load(dir.path())?)?;
         for key in ["ANTHROPIC_API_KEY", "GEMINI_API_KEY"] {
-            server.keys.lock().unwrap().insert(key.into(), "test".into());
+            lock(&server.keys).insert(key.into(), "test".into());
         }
-        let model =
-            |name: &str| server.models.lock().unwrap().iter().find(|m| m.name == name).cloned().unwrap();
+        let model = |name: &str| lock(&server.models).iter().find(|m| m.name == name).cloned().unwrap();
         let out = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<HashSet<_>>();
         let next = |name: &str, keys: &[&str]| server.fallback(&model(name), &out(keys)).map(|m| m.name);
         assert_eq!(next("opus", &["ANTHROPIC_API_KEY"]).as_deref(), Some("carbon"));

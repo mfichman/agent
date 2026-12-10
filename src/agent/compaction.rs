@@ -12,7 +12,30 @@ const SECTION_BUDGET: usize = 2 * 1024;
 /// Called at the start of a run, not between tool calls. A persisted user message always starts
 /// a turn, after the previous run finished (including repair of any interrupted tool batch).
 /// Inbox messages can arrive mid-turn, so are preserved but never used as cut points.
-pub(super) fn history(store: &Store, thread: i64, mut messages: Vec<Message>) -> Result<Vec<Message>> {
+#[allow(dead_code)] // retained for tests and byte-only callers; runs use history_with_budget
+pub(super) fn history(store: &Store, thread: i64, messages: Vec<Message>) -> Result<Vec<Message>> {
+    history_with_budget(store, thread, messages, None, None)
+}
+
+/// [`history`] with a token-aware trigger in addition to the byte threshold.
+///
+/// A checkpoint is taken when the removable prefix either reclaims at
+/// least [`MIN_RECLAIM`] serialized bytes (the original heuristic, kept so
+/// several turns share one cached prefix) or the estimated context has
+/// grown to roughly 70% of `context_tokens` while the removable prefix is
+/// worth reclaiming ([`min_token_reclaim`]). Token estimates are
+/// conservative (serialized bytes / 3, plus per-message overhead) and are
+/// anchored upward by `last_input_tokens` — the input count the provider
+/// reported for the previous request — when the caller knows it, since a
+/// provider's count beats any local estimate.
+pub(super) fn history_with_budget(
+    store: &Store,
+    thread: i64,
+    mut messages: Vec<Message>,
+    context_tokens: Option<u32>,
+    last_input_tokens: Option<u64>,
+) -> Result<Vec<Message>> {
+    let total_tokens = estimated_tokens(&messages);
     let saved = store
         .model_checkpoint(thread)?
         .filter(|(cut, _)| messages.get(*cut).is_some_and(|m| m.role == "user"));
@@ -27,10 +50,15 @@ pub(super) fn history(store: &Store, thread: i64, mut messages: Vec<Message>) ->
         .map(|(cut, _)| cut);
     if let Some(cut) = candidate.filter(|&cut| cut > old_cut) {
         let mut reclaim = 0;
+        let mut reclaim_tokens = 0u64;
         for m in &messages[old_cut..cut] {
             if !preserve(m) && !matches!(m.role.as_str(), "notice" | "fallback") {
-                reclaim += serde_json::to_vec(m)?.len();
-                if reclaim >= MIN_RECLAIM {
+                let len = serde_json::to_vec(m)?.len();
+                reclaim += len;
+                reclaim_tokens += tokens_for_bytes(len);
+                if reclaim >= MIN_RECLAIM
+                    || token_trigger(total_tokens, reclaim_tokens, context_tokens, last_input_tokens)
+                {
                     let text = summarize(&messages[..cut]);
                     store.save_model_checkpoint(thread, cut, &text)?;
                     checkpoint = Some((cut, text));
@@ -46,6 +74,39 @@ pub(super) fn history(store: &Store, thread: i64, mut messages: Vec<Message>) ->
         messages.extend(suffix);
     }
     Ok(messages)
+}
+
+/// Conservative token estimate for one serialized message: ~3 bytes per
+/// token (code and non-English text tokenize denser than the usual
+/// 4-chars-per-token rule of thumb) plus a small per-message overhead for
+/// role/tool-call framing the serialized form already includes. Erring
+/// high only means checkpointing a little early.
+fn tokens_for_bytes(len: usize) -> u64 {
+    len as u64 / 3 + 16
+}
+
+pub(super) fn estimated_tokens(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .map(|m| tokens_for_bytes(serde_json::to_vec(m).map(|v| v.len()).unwrap_or(m.text.len())))
+        .sum()
+}
+
+/// Smallest removable prefix (in estimated tokens) worth a checkpoint when
+/// the token trigger fires: an eighth of the window, clamped so tiny
+/// windows still need a real gain and huge ones do not wait forever.
+fn min_token_reclaim(budget: u64) -> u64 {
+    (budget / 8).clamp(1024, 32 * 1024)
+}
+
+fn token_trigger(total: u64, reclaim: u64, context_tokens: Option<u32>, last_input: Option<u64>) -> bool {
+    let Some(budget) = context_tokens.filter(|b| *b > 0) else {
+        return false;
+    };
+    let budget = u64::from(budget);
+    // The provider's last reported input is a floor for the estimate.
+    let effective = total.max(last_input.unwrap_or(0));
+    effective * 10 >= budget * 7 && reclaim >= min_token_reclaim(budget)
 }
 
 fn preserve(m: &Message) -> bool {
@@ -274,6 +335,76 @@ mod tests {
         messages.push(Message::text("thread", "Inbox report during the active turn"));
         assert_eq!(to_value(history(&store, thread, messages.clone())?)?, to_value(messages)?);
         assert!(store.model_checkpoint(thread)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn token_trigger_uses_budget_anchor_and_minimum_reclaim() {
+        // 70% of 3000 = 2100; minimum reclaim is clamped to 1024.
+        assert!(token_trigger(2200, 1500, Some(3000), None));
+        assert!(!token_trigger(2000, 1500, Some(3000), None));
+        // A worthless sliver is not checkpointed even near the limit.
+        assert!(!token_trigger(2900, 100, Some(3000), None));
+        // The provider's reported input anchors the estimate upward.
+        assert!(token_trigger(100, 1500, Some(3000), Some(2900)));
+        assert!(!token_trigger(100, 1500, Some(3000), None));
+        // No budget: the token trigger never fires (bytes still can).
+        assert!(!token_trigger(u64::MAX, u64::MAX, None, Some(u64::MAX)));
+        assert_eq!(min_token_reclaim(1_000_000), 32 * 1024);
+        assert_eq!(min_token_reclaim(4000), 1024);
+        // Estimates are in the right ballpark and grow with the text.
+        let small = estimated_tokens(&[Message::text("user", "hello")]);
+        let large = estimated_tokens(&[Message::text("user", &"a".repeat(3000))]);
+        assert!(small < large && large > 900 && large < 1200, "{small} {large}");
+    }
+
+    #[test]
+    fn token_budget_triggers_a_checkpoint_below_the_byte_threshold() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        store.create_project("test", dir.path().to_str().unwrap())?;
+        let bulk = "bulk tool output ".repeat(250); // ~4.5 KiB per reply: far under MIN_RECLAIM
+        let mut messages = vec![Message::text("user", "Original requirement")];
+        for _ in 0..2 {
+            messages.extend(tool_batch(&[("read_file", json!({"path":"big.rs"}), &bulk)]));
+        }
+        messages.push(Message::text("assistant", "An old decision worth keeping."));
+        messages.push(Message::text("user", "Turn two"));
+        messages.push(Message::text("assistant", "Done"));
+        messages.push(Message::text("user", "Turn three"));
+        messages.push(Message::text("assistant", "Done again"));
+        messages.push(Message::text("user", "Current request"));
+
+        // Byte-only: no checkpoint at this size.
+        let byte_thread = store.create_thread(1, "byte only", "test")?;
+        for m in &messages {
+            store.append(byte_thread, m)?;
+        }
+        let byte_result = history(&store, byte_thread, messages.clone())?;
+        assert_eq!(to_value(&byte_result)?, to_value(&messages)?);
+        assert!(store.model_checkpoint(byte_thread)?.is_none());
+
+        // With a 3000-token budget the same history compacts: the estimate
+        // is ~70%+ of the window and the prefix is worth reclaiming.
+        let token_thread = store.create_thread(1, "token aware", "test")?;
+        for m in &messages {
+            store.append(token_thread, m)?;
+        }
+        let compact = history_with_budget(&store, token_thread, messages.clone(), Some(3000), None)?;
+        let checkpoint = compact.iter().find(|m| m.role == "checkpoint").expect("token checkpoint");
+        assert!(checkpoint.text.contains("An old decision worth keeping."));
+        assert!(compact.iter().any(|m| m.text == "Original requirement"));
+        assert_eq!(compact.last().unwrap().text, "Current request");
+        assert!(store.model_checkpoint(token_thread)?.is_some());
+
+        // A generous budget leaves the same history alone.
+        let roomy = store.create_thread(1, "roomy", "test")?;
+        for m in &messages {
+            store.append(roomy, m)?;
+        }
+        let untouched = history_with_budget(&store, roomy, messages.clone(), Some(1_000_000), None)?;
+        assert_eq!(to_value(&untouched)?, to_value(&messages)?);
+        assert!(store.model_checkpoint(roomy)?.is_none());
         Ok(())
     }
 

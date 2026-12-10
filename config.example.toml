@@ -49,6 +49,7 @@ model = "gpt-6.2-sol"
 key_env = "OPENAI_API_KEY"
 rates = { input = 2000000, cached = 100000, written = 2500000, output = 10000000 }
 long_context = { threshold = 272000, rates = { input = 4000000, cached = 200000, written = 5000000, output = 15000000 } }
+context_tokens = 400000
 
 [[models]]
 name = "astra"
@@ -60,6 +61,7 @@ model = "gpt-6.2-astra"
 key_env = "OPENAI_API_KEY"
 rates = { input = 8000000, cached = 400000, written = 10000000, output = 40000000 }
 long_context = { threshold = 272000, rates = { input = 16000000, cached = 800000, written = 20000000, output = 60000000 } }
+context_tokens = 400000
 
 [[models]]
 name = "fable"
@@ -69,6 +71,7 @@ endpoint = "https://api.anthropic.com/v1/messages"
 model = "claude-fable-5-2"
 key_env = "ANTHROPIC_API_KEY"
 rates = { input = 8000000, cached = 200000, written = 10000000, output = 40000000 }
+context_tokens = 200000
 
 [[models]]
 name = "opus"
@@ -78,6 +81,7 @@ endpoint = "https://api.anthropic.com/v1/messages"
 model = "claude-opus-5-5"
 key_env = "ANTHROPIC_API_KEY"
 rates = { input = 4000000, cached = 200000, written = 5000000, output = 20000000 }
+context_tokens = 200000
 
 [[models]]
 name = "sonnet"
@@ -87,6 +91,7 @@ endpoint = "https://api.anthropic.com/v1/messages"
 model = "claude-sonnet-5-5"
 key_env = "ANTHROPIC_API_KEY"
 rates = { input = 2000000, cached = 100000, written = 2500000, output = 10000000 }
+context_tokens = 200000
 
 [[models]]
 name = "haiku"
@@ -97,6 +102,7 @@ model = "claude-haiku-5-5"
 key_env = "ANTHROPIC_API_KEY"
 rates = { input = 100000, cached = 10000, written = 125000, output = 500000 }
 long_context = { threshold = 100000, rates = { input = 500000, cached = 50000, written = 625000, output = 2500000 } }
+context_tokens = 200000
 
 [[models]]
 name = "carbon"
@@ -106,6 +112,7 @@ endpoint = "https://generativelanguage.googleapis.com/v1beta/interactions"
 model = "gemini-4-carbon"
 key_env = "GEMINI_API_KEY"
 rates = { input = 4000000, cached = 200000, written = 4000000, output = 20000000 }
+context_tokens = 1000000
 
 [[models]]
 name = "neon"
@@ -115,6 +122,7 @@ endpoint = "https://generativelanguage.googleapis.com/v1beta/interactions"
 model = "gemini-4-neon"
 key_env = "GEMINI_API_KEY"
 rates = { input = 3000000, cached = 150000, written = 3000000, output = 15000000 }
+context_tokens = 1000000
 
 [[models]]
 name = "hydrogen"
@@ -124,6 +132,7 @@ endpoint = "https://generativelanguage.googleapis.com/v1beta/interactions"
 model = "gemini-4-hydrogen"
 key_env = "GEMINI_API_KEY"
 rates = { input = 1500000, cached = 75000, written = 1500000, output = 7500000 }
+context_tokens = 1000000
 
 [[models]]
 name = "deepseek"
@@ -179,6 +188,7 @@ model = "glm-5.4"
 key_env = "ZAI_API_KEY"
 output_limit_key = "max_tokens"
 rates = { input = 1400000, cached = 260000, written = 1400000, output = 4400000 }
+context_tokens = 256000
 
 [[models]]
 name = "glm-flash"
@@ -208,6 +218,8 @@ endpoint = "https://api.meta.ai/v1/responses"
 model = "muse-wonder-1.0"
 key_env = "META_API_KEY"
 rates = { input = 4000000, cached = 200000, written = 4000000, output = 20000000 }
+context_tokens = 256000
+thinking = { low = "low", medium = "medium", high = "high", max = "max" }
 
 [[models]]
 name = "muse-spark"
@@ -217,6 +229,8 @@ endpoint = "https://api.meta.ai/v1/responses"
 model = "muse-spark-1.3"
 key_env = "META_API_KEY"
 rates = { input = 1250000, cached = 150000, written = 1250000, output = 4250000 }
+context_tokens = 256000
+thinking = { low = "low", medium = "medium", high = "high", max = "max" }
 
 [[models]]
 name = "muse-ember"
@@ -227,6 +241,8 @@ model = "muse-ember-1.1"
 key_env = "META_API_KEY"
 max_output_tokens = 524288
 rates = { input = 70000, cached = 2000, written = 70000, output = 350000 }
+context_tokens = 256000
+thinking = { low = "low", medium = "medium", high = "high", max = "max" }
 
 # Other tool-calling models can use these same adapters. For OpenRouter or local
 # OpenAI-compatible servers, configure api="openai", the full endpoint, any model

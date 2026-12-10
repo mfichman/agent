@@ -8,6 +8,37 @@ pub const VERSION: u16 = 4;
 pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
 pub const DEFAULT_EFFORT: &str = "high";
 
+/// Per-device role assigned by the daemon (from its paired-device record), never asserted by
+/// the connecting client. `Full` (the serde default, for peers/records that predate roles) may
+/// issue every request; `ReadOnly` may issue only read-only requests (see
+/// [`Request::required_role`]). Enforcement point: the daemon must call
+/// `ClientInfo::allows` / `Request::is_mutating` before dispatch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum DeviceRole {
+    /// May issue mutating and read-only requests (default, for backward compatibility).
+    #[default]
+    Full,
+    /// May issue only read-only requests: listing/opening threads, polling for client
+    /// queries, listing a directory, and fetching an attachment.
+    ReadOnly,
+}
+
+impl DeviceRole {
+    /// Whether a device with this role may issue a request needing `required`.
+    pub fn allows(self, required: DeviceRole) -> bool {
+        required == DeviceRole::ReadOnly || self == DeviceRole::Full
+    }
+    pub fn is_read_only(self) -> bool {
+        self == DeviceRole::ReadOnly
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceRole::Full => "full",
+            DeviceRole::ReadOnly => "read_only",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Packet<T> {
     pub version: u16,
@@ -113,6 +144,16 @@ pub struct ClientInfo {
     pub name: String,
     pub platform: String,
     pub capabilities: Vec<String>,
+    /// Daemon-assigned role for this device. Records that predate roles deserialize as `Full`.
+    #[serde(default)]
+    pub role: DeviceRole,
+}
+
+impl ClientInfo {
+    /// Whether this device may issue `request`, per [`Request::required_role`].
+    pub fn allows(&self, request: &Request) -> bool {
+        self.role.allows(request.required_role())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -161,6 +202,43 @@ pub struct Overview {
     pub fallback: Vec<ModelInfo>,
 }
 
+impl Request {
+    /// Role a device must hold to issue this request. Read-only requests mutate no daemon
+    /// state: listing/opening threads, polling for client queries (the transport by which a
+    /// client answers daemon-initiated queries; each query itself is capability-checked
+    /// separately), listing folders, and fetching an attachment's bytes. Everything else —
+    /// creating/deleting projects and threads, sending/cancelling work, changing model,
+    /// effort or fallback, resuming/removing queued work, and saving API keys — is mutating
+    /// and requires `Full`.
+    pub fn required_role(&self) -> DeviceRole {
+        match self {
+            Request::List
+            | Request::Open { .. }
+            | Request::PollClient { .. }
+            | Request::ListDirectory { .. }
+            | Request::GetAttachment { .. } => DeviceRole::ReadOnly,
+            Request::CreateProject { .. }
+            | Request::DeleteProject { .. }
+            | Request::SetKey { .. }
+            | Request::CreateThread { .. }
+            | Request::Send { .. }
+            | Request::Cancel { .. }
+            | Request::SetModel { .. }
+            | Request::SetFallback { .. }
+            | Request::SetEffort { .. }
+            | Request::DeleteThread { .. }
+            | Request::DeleteThreadsBelow { .. }
+            | Request::RemoveQueuedMessage { .. }
+            | Request::ResumeQueue { .. } => DeviceRole::Full,
+        }
+    }
+
+    /// Whether issuing this request changes daemon state (requires a `Full` device).
+    pub fn is_mutating(&self) -> bool {
+        self.required_role() == DeviceRole::Full
+    }
+}
+
 impl Overview {
     /// The anchor and the threads after it in the sidebar's project-filtered order.
     pub fn threads_below(&self, anchor: i64) -> Option<(&Thread, impl Iterator<Item = &Thread>)> {
@@ -202,6 +280,10 @@ pub struct Thread {
     /// One of `EFFORTS`.
     #[serde(default)]
     pub effort: String,
+    /// Isolated git worktree this thread works in, when one was created for it;
+    /// absent means it shares the project directory.
+    #[serde(default)]
+    pub worktree_path: Option<String>,
     pub cost_nanousd: u64,
     #[serde(default)]
     pub unpriced_calls: u64,
@@ -290,6 +372,72 @@ pub struct Usage {
     pub cost_nanousd: u64,
     #[serde(default)]
     pub unpriced_calls: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_requests() -> Vec<(Request, DeviceRole)> {
+        use DeviceRole::{Full, ReadOnly};
+        vec![
+            (Request::List, ReadOnly),
+            (Request::CreateProject { name: "p".into(), path: "/tmp".into() }, Full),
+            (Request::DeleteProject { project: 1 }, Full),
+            (Request::SetKey { key_env: "OPENAI_API_KEY".into(), key: "k".into() }, Full),
+            (Request::ListDirectory { path: String::new() }, ReadOnly),
+            (Request::CreateThread { project: 1, title: "t".into(), model: "m".into() }, Full),
+            (Request::Open { thread: 1 }, ReadOnly),
+            (Request::Send { thread: 1, text: "hi".into() }, Full),
+            (Request::Cancel { thread: 1 }, Full),
+            (Request::SetModel { thread: 1, model: "m".into() }, Full),
+            (Request::SetFallback { order: vec!["m".into()] }, Full),
+            (Request::SetEffort { thread: 1, effort: "high".into() }, Full),
+            (
+                Request::PollClient { platform: "test".into(), capabilities: vec![], replies: vec![] },
+                ReadOnly,
+            ),
+            (Request::DeleteThread { thread: 1 }, Full),
+            (Request::DeleteThreadsBelow { thread: 1 }, Full),
+            (Request::RemoveQueuedMessage { thread: 1, message: 1 }, Full),
+            (Request::ResumeQueue { thread: 1 }, Full),
+            (Request::GetAttachment { thread: 1, attachment: 1 }, ReadOnly),
+        ]
+    }
+
+    #[test]
+    fn every_request_variant_is_classified() {
+        // Exhaustiveness is also enforced by the `match` in `required_role`; this pins the
+        // intended role of every variant so a new variant cannot slip in unclassified
+        // without being added here.
+        for (request, expected) in all_requests() {
+            assert_eq!(request.required_role(), expected, "{request:?}");
+            assert_eq!(request.is_mutating(), expected == DeviceRole::Full, "{request:?}");
+        }
+    }
+
+    #[test]
+    fn roles_gate_mutations_and_default_to_full() {
+        let full = ClientInfo {
+            id: "a".into(),
+            name: "a".into(),
+            platform: "test".into(),
+            capabilities: vec![],
+            role: DeviceRole::Full,
+        };
+        let read_only = ClientInfo { role: DeviceRole::ReadOnly, ..full.clone() };
+        for (request, expected) in all_requests() {
+            assert!(full.allows(&request), "full must allow {request:?}");
+            assert_eq!(read_only.allows(&request), expected == DeviceRole::ReadOnly, "{request:?}");
+        }
+        // Wire format predating roles (no `role` field) deserializes as Full.
+        let legacy: ClientInfo =
+            serde_json::from_str(r#"{"id":"a","name":"a","platform":"test","capabilities":[]}"#).unwrap();
+        assert_eq!(legacy.role, DeviceRole::Full);
+        assert!(DeviceRole::Full.allows(DeviceRole::Full));
+        assert!(!DeviceRole::ReadOnly.allows(DeviceRole::Full));
+        assert!(DeviceRole::ReadOnly.allows(DeviceRole::ReadOnly));
+    }
 }
 
 impl Usage {

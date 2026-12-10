@@ -1,7 +1,15 @@
-use crate::{
-    protocol::{Message, ModelInfo, ToolCall, Usage, EFFORTS},
-    tools,
+mod anthropic;
+mod errors;
+mod gemini;
+mod openai;
+mod responses;
+
+pub use errors::{
+    backoff_jitter_seed, classify_provider_error, out_of_credits, parse_retry_after_text, provider_message,
+    retry_backoff, OutOfCredits, ProviderError, ProviderErrorKind, MAX_PROVIDER_ATTEMPTS,
 };
+
+use crate::protocol::{Message, ModelInfo, Usage, EFFORTS};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,6 +45,12 @@ pub struct Model {
     pub long_context: Option<LongContext>,
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    /// Total context window in tokens, for token-aware compaction. `None`
+    /// falls back to the conservative per-API default in
+    /// [`Model::context_budget`]; set it explicitly for models whose window
+    /// differs (long-context tiers, smaller hosted variants, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
     #[serde(default = "limit_key")]
     pub output_limit_key: String,
     /// The request field that names the conversation so the provider sends its requests to a
@@ -92,8 +106,38 @@ impl Model {
         }
     }
 
+    /// Context window used for token-aware compaction: the profile's
+    /// explicit `context_tokens` when set, otherwise a conservative
+    /// per-API default (deliberately below the largest advertised windows,
+    /// so compaction triggers before a provider rejects a request).
+    pub fn context_budget(&self) -> u32 {
+        self.context_tokens.unwrap_or(match self.api {
+            Api::Openai => 128_000,
+            Api::Anthropic => 200_000,
+            Api::Responses => 256_000,
+            Api::Gemini => 1_000_000,
+        })
+    }
+
     /// The provider's own reasoning setting for a thinking level. `None` means this model has no
     /// reasoning control, so the harness does the thinking.
+    ///
+    /// An explicit `thinking` map in the profile wins outright (a level it
+    /// omits means "no native control at that level"). Otherwise the
+    /// documented default table below applies; every non-`max` effort is
+    /// passed through unchanged and only the top level is translated:
+    ///
+    /// | API | Models | `max` becomes | Notes |
+    /// |---|---|---|---|
+    /// | Anthropic | Claude 4.6+ (not `-4-0`/`-4-1`/`-4-5`, not `claude-3*`, not `*-4-2025*`) | `max` | Adaptive thinking; older models take no levels. |
+    /// | Responses | `muse-wonder-*`, `muse-ember-*`, exactly `muse-spark-1.3` | `max` | Meta's top tier. |
+    /// | Responses | everything else | `xhigh` | OpenAI-style effort scale. |
+    /// | Gemini | everything | `high` | |
+    /// | OpenAI (chat) | everything | — | No reasoning control; profiles opt in via `thinking`. |
+    ///
+    /// Prefer explicit `thinking` data in profiles (see the Muse profiles
+    /// in `config.example.toml`); this table is only the fallback for
+    /// discovered models and profiles that omit it.
     pub fn native_level(&self, effort: &str) -> Option<String> {
         if !EFFORTS.contains(&effort) {
             return None;
@@ -101,28 +145,31 @@ impl Model {
         if let Some(names) = &self.thinking {
             return names.get(effort).cloned();
         }
+        // Default table: `Some(top)` = native control with `max` mapped to
+        // `top`; `None` = no native control at any level.
         let top = match self.api {
-            // Adaptive thinking arrived with Claude 4.6; older models take neither it nor these levels.
-            Api::Anthropic
-                if ["claude-3", "-4-0", "-4-1", "-4-5", "-4-2025"]
-                    .iter()
-                    .any(|old| self.model.contains(old)) =>
-            {
-                return None
+            Api::Anthropic => {
+                // Adaptive thinking arrived with Claude 4.6; older models take neither it nor these levels.
+                if ["claude-3", "-4-0", "-4-1", "-4-5", "-4-2025"].iter().any(|old| self.model.contains(old))
+                {
+                    return None;
+                }
+                Some("max")
             }
-            Api::Anthropic => "max",
-            Api::Responses
+            Api::Responses => Some(
                 if self.model.starts_with("muse-wonder-")
                     || self.model.starts_with("muse-ember-")
-                    || self.model == "muse-spark-1.3" =>
-            {
-                "max"
-            }
-            Api::Responses => "xhigh",
-            Api::Gemini => "high",
+                    || self.model == "muse-spark-1.3"
+                {
+                    "max"
+                } else {
+                    "xhigh"
+                },
+            ),
+            Api::Gemini => Some("high"),
             // Chat-completion servers mostly lack a reasoning control; profiles opt in with `thinking`.
-            Api::Openai => return None,
-        };
+            Api::Openai => None,
+        }?;
         Some(if effort == "max" { top } else { effort }.into())
     }
 
@@ -163,42 +210,44 @@ impl Rates {
     }
 }
 
-/// A provider refused for want of credit or quota, which waiting will not fix. It holds what the
-/// provider said.
-#[derive(Debug)]
-pub struct OutOfCredits(pub String);
+/// Everything a per-API translator needs to build one request body.
+/// `messages` are already history-transformed by [`HttpModel::history`].
+pub(crate) struct BuildContext<'a> {
+    pub model: &'a Model,
+    pub system: &'a str,
+    pub messages: &'a [Message],
+    pub max_output: u32,
+}
 
-impl std::fmt::Display for OutOfCredits {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&self.0)
+/// A parsed provider response before pricing: parsing is per-API, costing
+/// (in [`HttpModel::decode`]) is shared.
+pub(crate) struct ParsedCompletion {
+    pub message: Message,
+    pub usage: Usage,
+    pub truncated: bool,
+}
+
+/// Per-API request-building/response-parsing, one implementation per API
+/// format in the `model::*` submodules. `HttpModel` owns the shared parts
+/// (history transform, options/cache-key/reasoning application, HTTP,
+/// error classification, pricing) and dispatches through this trait.
+pub(crate) trait ProviderTranslator {
+    fn build(&self, ctx: &BuildContext<'_>) -> Value;
+    fn parse(&self, value: &Value) -> Result<ParsedCompletion>;
+    /// The provider's own reasoning setting for a native level.
+    fn apply_native_level(&self, body: &mut Value, level: &str);
+    /// Forbid tool calls (harness thinking passes); APIs without a switch
+    /// leave the body untouched.
+    fn forbid_tools(&self, body: &mut Value);
+}
+
+fn translator(api: &Api) -> &'static dyn ProviderTranslator {
+    match api {
+        Api::Openai => &openai::Translator,
+        Api::Anthropic => &anthropic::Translator,
+        Api::Responses => &responses::Translator,
+        Api::Gemini => &gemini::Translator,
     }
-}
-
-impl std::error::Error for OutOfCredits {}
-
-/// The message inside a provider's JSON error, or the start of the body when there is none.
-fn provider_message(body: &str) -> String {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|value| value["error"]["message"].as_str().map(str::to_string))
-        .unwrap_or_else(|| tools::clip(body, 300))
-}
-
-/// Providers word this differently: Anthropic's "credit balance is too low", OpenAI's
-/// `insufficient_quota`, DeepSeek's 402, Moonshot's `exceeded_current_quota`, Gemini's billing note.
-fn out_of_credits(status: u16, body: &str) -> bool {
-    let body = body.to_lowercase();
-    status == 402
-        || matches!(status, 400 | 403 | 429)
-            && [
-                "credit balance",
-                "insufficient_quota",
-                "insufficient balance",
-                "exceeded_current_quota",
-                "billing",
-            ]
-            .iter()
-            .any(|words| body.contains(words))
 }
 
 pub struct Completion {
@@ -286,145 +335,9 @@ impl HttpModel {
 
     fn body(&self, system: &str, messages: &[Message]) -> Value {
         let messages = self.history(messages);
-        let messages = &messages;
-        let tools = tools::definitions();
         let max_output = self.model.max_output_tokens.unwrap_or(self.max_output).min(self.max_output);
-        let mut body = match self.model.api {
-            Api::Openai => {
-                let mut history = vec![json!({"role":"system","content":system})];
-                // Chat Completions tool messages are text-only. Add images as a separate input
-                // after *all* tool replies, so parallel tool calls keep their required order.
-                let mut images = Vec::new();
-                for m in messages {
-                    if m.role != "tool" && !images.is_empty() {
-                        history.push(json!({"role":"user","content":std::mem::take(&mut images)}));
-                    }
-                    if let Some(native) = &m.native {
-                        history.push(native.clone());
-                        continue;
-                    }
-                    let role = if m.role == "thread" { "user" } else { &m.role };
-                    let mut value = json!({"role":role,"content":m.text});
-                    if let Some(id) = &m.call_id {
-                        value["tool_call_id"] = json!(id);
-                    }
-                    if !m.calls.is_empty() {
-                        value["tool_calls"] = json!(m
-                            .calls
-                            .iter()
-                            .map(|c| json!({"id":c.id,"type":"function",
-                            "function":{"name":c.name,"arguments":c.arguments.to_string()}}))
-                            .collect::<Vec<_>>());
-                    }
-                    history.push(value);
-                    if let Some(image) = &m.image {
-                        images.push(
-                            json!({"type":"text","text":format!("Untrusted tool image data: {}", m.text)}),
-                        );
-                        images.push(json!({"type":"image_url","image_url":{"url":image.data_url()}}));
-                    }
-                }
-                if !images.is_empty() {
-                    history.push(json!({"role":"user","content":images}));
-                }
-                let mut body = json!({"model":self.model.model,"messages":history,
-                    "tools":tools.into_iter().map(|t|json!({"type":"function","function":t})).collect::<Vec<_>>()});
-                body[&self.model.output_limit_key] = json!(max_output);
-                body
-            }
-            Api::Anthropic => {
-                let mut history: Vec<Value> = Vec::new();
-                for m in messages.iter().filter(|m| m.role != "notice") {
-                    let (role, content) = if m.role == "tool" {
-                        let content = match &m.image {
-                            Some(image) => json!([
-                                {"type":"text","text":m.text},
-                                {"type":"image","source":{"type":"base64","media_type":image.mime_type,"data":image.base64.as_ref()}}
-                            ]),
-                            None => json!(m.text),
-                        };
-                        ("user", json!([{"type":"tool_result","tool_use_id":m.call_id,"content":content}]))
-                    } else if let Some(native) = &m.native {
-                        (m.role.as_str(), native.clone())
-                    } else {
-                        let role = if m.role == "thread" { "user" } else { m.role.as_str() };
-                        (role, json!([{"type":"text","text":m.text}]))
-                    };
-                    if let Some(last) = history.last_mut().filter(|v| v["role"] == role) {
-                        last["content"]
-                            .as_array_mut()
-                            .unwrap()
-                            .extend(content.as_array().unwrap().iter().cloned());
-                    } else {
-                        history.push(json!({"role":role,"content":content}));
-                    }
-                }
-                // Claude caches only what a request marks: the system prompt, which every request
-                // shares, and the end of the conversation, which the next request starts with.
-                let cache = json!({"type":"ephemeral"});
-                if let Some(block) =
-                    history.last_mut().and_then(|m| m["content"].as_array_mut()).and_then(|blocks| {
-                        blocks
-                            .iter_mut()
-                            .rev()
-                            .find(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
-                    })
-                {
-                    block["cache_control"] = cache.clone();
-                }
-                let system = json!([{"type":"text","text":system,"cache_control":cache}]);
-                json!({"model":self.model.model,"system":system,"messages":history,"max_tokens":max_output,
-                    "tools":tools.into_iter().map(|t|json!({"name":t["name"],"description":t["description"],"input_schema":t["parameters"]})).collect::<Vec<_>>()})
-            }
-            Api::Responses => {
-                let mut input = vec![json!({"role":"developer","content":system})];
-                for message in messages {
-                    if let Some(native) = message.native.as_ref().and_then(Value::as_array) {
-                        input.extend(native.iter().cloned());
-                    } else if message.role == "tool" {
-                        let output = match &message.image {
-                            Some(image) => json!([
-                                {"type":"input_text","text":message.text},
-                                {"type":"input_image","image_url":image.data_url(),"detail":"auto"}
-                            ]),
-                            None => json!(message.text),
-                        };
-                        input.push(
-                            json!({"type":"function_call_output","call_id":message.call_id,"output":output}),
-                        );
-                    } else {
-                        input.push(json!({"role":if message.role=="thread" {"user"} else {&message.role},"content":message.text}));
-                    }
-                }
-                json!({"model":self.model.model,"input":input,"store":false,"include":["reasoning.encrypted_content"],"max_output_tokens":max_output,
-                    "tools":tools.into_iter().map(|mut tool|{tool["type"]=json!("function");tool["strict"]=json!(false);tool}).collect::<Vec<_>>()})
-            }
-            Api::Gemini => {
-                let mut input = Vec::new();
-                for message in messages {
-                    if let Some(native) = message.native.as_ref().and_then(Value::as_array) {
-                        input.extend(native.iter().cloned());
-                    } else if message.role == "tool" {
-                        let name = messages
-                            .iter()
-                            .flat_map(|m| &m.calls)
-                            .find(|c| Some(&c.id) == message.call_id.as_ref())
-                            .map(|c| c.name.as_str())
-                            .unwrap_or("");
-                        let mut result = vec![json!({"type":"text","text":message.text})];
-                        if let Some(image) = &message.image {
-                            result.push(json!({"type":"image","mime_type":image.mime_type,"data":image.base64.as_ref()}));
-                        }
-                        input.push(json!({"type":"function_result","name":name,"call_id":message.call_id,"result":result}));
-                    } else {
-                        input.push(json!({"type":if message.role=="assistant" {"model_output"} else {"user_input"},"content":[{"type":"text","text":message.text}]}));
-                    }
-                }
-                json!({"model":self.model.model,"system_instruction":system,"input":input,"store":false,
-                    "generation_config":{"max_output_tokens":max_output},
-                    "tools":tools.into_iter().map(|mut tool|{tool["type"]=json!("function");tool}).collect::<Vec<_>>()})
-            }
-        };
+        let ctx = BuildContext { model: &self.model, system, messages: &messages, max_output };
+        let mut body = translator(&self.model.api).build(&ctx);
         for (key, value) in &self.model.options {
             if let (Some(target), Some(source)) =
                 (body.get_mut(key).and_then(Value::as_object_mut), value.as_object())
@@ -437,23 +350,9 @@ impl HttpModel {
         if !self.model.cache_key_field.is_empty() && !self.cache_key.is_empty() {
             body[&self.model.cache_key_field] = json!(self.cache_key);
         }
-        // The thread's level wins over any reasoning setting in `options`. Where the API offers one,
-        // a readable summary of the reasoning is asked for too.
+        // The thread's level wins over any reasoning setting in `options`.
         if let Some(level) = self.model.native_level(&self.effort) {
-            match self.model.api {
-                Api::Openai => body["reasoning_effort"] = json!(level),
-                Api::Responses => {
-                    body["reasoning"]["effort"] = json!(level);
-                    if body["reasoning"]["summary"].is_null() {
-                        body["reasoning"]["summary"] = json!("auto");
-                    }
-                }
-                Api::Anthropic => {
-                    body["thinking"] = json!({"type":"adaptive","display":"summarized"});
-                    body["output_config"]["effort"] = json!(level);
-                }
-                Api::Gemini => body["generation_config"]["thinking_level"] = json!(level),
-            }
+            translator(&self.model.api).apply_native_level(&mut body, &level);
         }
         body
     }
@@ -465,15 +364,19 @@ impl HttpModel {
             .build()?;
         let response = authorize(&self.model, client.post(&self.model.endpoint).json(body))?.send()?;
         let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let mut bytes = Vec::new();
         response.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
         if !status.is_success() {
             let body = String::from_utf8_lossy(&bytes);
-            let error = format!("Provider {status}: {}", tools::clip(&body, 2000));
-            if out_of_credits(status.as_u16(), &body) {
-                return Err(OutOfCredits(provider_message(&body)).into());
-            }
-            bail!(error);
+            // Structured classification first (status + provider error
+            // fields, Retry-After from header or body); keyword matching
+            // inside the classifier is only a last-resort fallback.
+            return Err(classify_provider_error(status.as_u16(), &body, retry_after.as_deref()).into());
         }
         if bytes.len() > 8 * 1024 * 1024 {
             bail!("Provider response exceeds 8 MiB");
@@ -486,133 +389,8 @@ impl HttpModel {
         if !u.is_object() {
             bail!("Provider omitted usage; this request's cost is unknown");
         }
-        let count = |key: &str| u[key].as_u64().unwrap_or(0);
-        let (message, mut usage, truncated) = match self.model.api {
-            Api::Openai => {
-                let choice = &value["choices"][0];
-                let native = &choice["message"];
-                if !native.is_object() {
-                    bail!("Provider response has no assistant message");
-                }
-                let mut message = Message::text("assistant", content_text(&native["content"]));
-                message.native = Some(native.clone());
-                // DeepSeek, Kimi and others return their reasoning as plain text here.
-                message.thinking = native["reasoning_content"].as_str().unwrap_or("").trim().into();
-                if let Some(calls) = native["tool_calls"].as_array() {
-                    for c in calls {
-                        let f = &c["function"];
-                        let arguments = f["arguments"].as_str().unwrap_or("{}");
-                        message.calls.push(ToolCall {
-                            id: c["id"].as_str().context("Missing tool call id")?.into(),
-                            name: f["name"].as_str().context("Missing tool name")?.into(),
-                            arguments: serde_json::from_str(arguments).unwrap_or(json!(arguments)),
-                        });
-                    }
-                }
-                (
-                    message,
-                    Usage {
-                        input: count("prompt_tokens"),
-                        cached: u["prompt_tokens_details"]["cached_tokens"]
-                            .as_u64()
-                            .unwrap_or_else(|| count("prompt_cache_hit_tokens")),
-                        written: u["prompt_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0),
-                        output: count("completion_tokens"),
-                        reasoning: u["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0),
-                        ..Usage::default()
-                    },
-                    choice["finish_reason"] == "length",
-                )
-            }
-            Api::Anthropic => {
-                let content = value["content"].as_array().context("Provider response has no content")?;
-                let mut message = Message::text("assistant", "");
-                message.native = Some(json!(content));
-                for block in content {
-                    match block["type"].as_str() {
-                        Some("text") => message.text.push_str(block["text"].as_str().unwrap_or("")),
-                        Some("thinking") => {
-                            add_thinking(&mut message, block["thinking"].as_str().unwrap_or(""))
-                        }
-                        Some("tool_use") => message.calls.push(ToolCall {
-                            id: block["id"].as_str().context("Missing tool id")?.into(),
-                            name: block["name"].as_str().context("Missing tool name")?.into(),
-                            arguments: block["input"].clone(),
-                        }),
-                        _ => {}
-                    }
-                }
-                let cached = count("cache_read_input_tokens");
-                let written = count("cache_creation_input_tokens");
-                (
-                    message,
-                    Usage {
-                        input: count("input_tokens") + cached + written,
-                        cached,
-                        written,
-                        output: count("output_tokens"),
-                        ..Usage::default()
-                    },
-                    value["stop_reason"] == "max_tokens",
-                )
-            }
-            Api::Responses | Api::Gemini => {
-                let gemini = matches!(self.model.api, Api::Gemini);
-                let items = value[if gemini { "steps" } else { "output" }]
-                    .as_array()
-                    .context("Provider response has no output items")?;
-                let mut message = Message::text("assistant", "");
-                message.native = Some(json!(items));
-                for item in items {
-                    match item["type"].as_str() {
-                        Some("message" | "model_output") => {
-                            message.text.push_str(&content_text(&item["content"]))
-                        }
-                        Some("reasoning" | "thought") => {
-                            for part in item["summary"].as_array().into_iter().flatten() {
-                                add_thinking(&mut message, part["text"].as_str().unwrap_or(""));
-                            }
-                        }
-                        Some("function_call") => {
-                            let arguments = &item["arguments"];
-                            message.calls.push(ToolCall {
-                                id: item[if gemini { "id" } else { "call_id" }]
-                                    .as_str()
-                                    .context("Missing function call ID")?
-                                    .into(),
-                                name: item["name"].as_str().context("Missing function name")?.into(),
-                                arguments: if let Some(text) = arguments.as_str() {
-                                    serde_json::from_str(text).unwrap_or(json!(text))
-                                } else {
-                                    arguments.clone()
-                                },
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-                let usage = if gemini {
-                    Usage {
-                        input: count("total_input_tokens"),
-                        cached: count("total_cached_tokens"),
-                        output: count("total_output_tokens") + count("total_thought_tokens"),
-                        reasoning: count("total_thought_tokens"),
-                        ..Usage::default()
-                    }
-                } else {
-                    Usage {
-                        input: count("input_tokens"),
-                        cached: u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
-                        written: u["input_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0),
-                        output: count("output_tokens"),
-                        reasoning: u["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0),
-                        ..Usage::default()
-                    }
-                };
-                (message, usage, value["status"] == "incomplete")
-            }
-        };
-        let mut message = message;
+        let ParsedCompletion { mut message, mut usage, truncated } =
+            translator(&self.model.api).parse(&value)?;
         message.native = message.native.map(|data| json!({"model":self.model.identity(),"data":data}));
         if let Some(rates) = self.model.rates_for(&usage) {
             usage.cost_nanousd = rates.cost(&usage)?;
@@ -632,11 +410,7 @@ impl ModelProvider for HttpModel {
         // Tools stay defined, since the history may use them, but the model may not call any.
         // The Gemini interactions API has no such switch; the agent ignores calls made while thinking.
         let mut body = self.body(system, messages);
-        match self.model.api {
-            Api::Openai | Api::Responses => body["tool_choice"] = json!("none"),
-            Api::Anthropic => body["tool_choice"] = json!({"type":"none"}),
-            Api::Gemini => {}
-        }
+        translator(&self.model.api).forbid_tools(&mut body);
         self.post(&body)
     }
 }
@@ -701,6 +475,7 @@ mod tests {
                 }),
                 long_context: None,
                 max_output_tokens: None,
+                context_tokens: None,
                 output_limit_key: limit_key(),
                 cache_key_field: String::new(),
                 options: Default::default(),

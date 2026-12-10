@@ -16,6 +16,12 @@ pub trait Agent: Send {
 
 pub trait Client: Send + Sync {
     fn query(&self, request: &ClientRequest, cancelled: &AtomicBool) -> Result<ClientResponse>;
+    /// Role this client presents when polling. Defaults to `Full` for existing clients;
+    /// the daemon's paired-device record is authoritative, so a client cannot escalate by
+    /// returning `Full` here (the server assigns the stored role to `ClientInfo`).
+    fn role(&self) -> DeviceRole {
+        DeviceRole::Full
+    }
     fn capabilities(&self) -> Vec<String> {
         vec!["state".into(), "ask".into()]
     }

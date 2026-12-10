@@ -183,6 +183,12 @@ fn update(
             model.rates = None;
             model.long_context = None;
             model.max_output_tokens = None;
+            // A discovered model does not inherit the seed profile's context
+            // window or explicit thinking levels: both are filled from
+            // metadata below, or fall back to the per-API defaults and the
+            // documented native-level table for this model id.
+            model.context_tokens = None;
+            model.thinking = None;
             model.options.clear();
         }
         if model.rates.is_none() {
@@ -194,6 +200,15 @@ fn update(
                     })
                     .flatten()
             });
+        }
+        if model.context_tokens.is_none() {
+            model.context_tokens = meta["limit"]["context"]
+                .as_u64()
+                .or_else(|| entry["context_length"].as_u64())
+                .or_else(|| entry["max_context_length"].as_u64())
+                .or_else(|| entry["input_token_limit"].as_u64())
+                .filter(|n| *n > 0)
+                .and_then(|n| u32::try_from(n).ok());
         }
         model.max_output_tokens = entry["max_output_tokens"]
             .as_u64()

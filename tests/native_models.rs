@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
     net::TcpListener,
-    sync::atomic::AtomicBool,
+    sync::{atomic::AtomicBool, Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -129,6 +129,7 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
             rates: Some(Rates { input: 2_000_000, cached: 100_000, written: 2_500_000, output: 10_000_000 }),
             long_context: None,
             max_output_tokens: None,
+            context_tokens: None,
             output_limit_key: String::new(),
             cache_key_field: String::new(),
             thinking: None,
@@ -158,6 +159,7 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
                 clients: &ConnectedClients::default(),
                 fallback: &|_, _| None,
                 spawn_thread: None,
+                store: Arc::new(Mutex::new(Store::open(dir.path())?)),
             },
         )?;
         store.finish(id, None)?;

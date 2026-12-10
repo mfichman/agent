@@ -7,8 +7,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-const APP_THREADS_VIEW: &str = "CREATE VIEW IF NOT EXISTS app_threads AS
-    SELECT id,project,title,model,state,cost AS cost_nanousd FROM threads;";
+/// Latest `app_threads` shape (schema v3): renames `cost`, adds `effort` and
+/// `worktree_path`, and never exposes retired columns such as `labels`.
+/// Schema v4 adds the per-device `role` and drops the 32-byte `psk` length
+/// check so PSKs can be stored sealed (longer than the raw key).
+const APP_THREADS_VIEW: &str = "CREATE VIEW app_threads AS
+    SELECT id,project,title,model,state,cost AS cost_nanousd,effort,worktree_path FROM threads;";
+
+/// Schema v1 shape, before `worktree_path` existed.
+const APP_THREADS_VIEW_V1: &str = "CREATE VIEW IF NOT EXISTS app_threads AS
+    SELECT id,project,title,model,state,cost AS cost_nanousd,effort FROM threads;";
+
+/// Highest `PRAGMA user_version` this build understands.
+const SCHEMA_VERSION: i64 = 4;
 
 const MAX_QUEUED_MESSAGES: usize = 16;
 
@@ -16,16 +27,33 @@ pub const SQL_DEFAULT_BYTES: usize = 8 * 1024;
 pub const SQL_MIN_BYTES: usize = 1024;
 pub const SQL_MAX_BYTES: usize = 32 * 1024;
 
-pub struct Store(pub Connection);
+/// The daemon database plus the master key sealing saved secrets at rest
+/// (`secrets.key` in the data directory). The key never appears in any view.
+pub struct Store(pub Connection, [u8; 32]);
 
-impl Store {
-    pub fn open(directory: &Path) -> Result<Self> {
-        std::fs::create_dir_all(directory)?;
-        let db = Connection::open(directory.join("app.sqlite"))?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
-            CREATE TABLE IF NOT EXISTS projects (
+/// Upgrades `db` to [`SCHEMA_VERSION`] in one transaction, or does nothing when current.
+///
+/// Ladder (databases predating versioning sit at 0 and take every step, which is
+/// what makes each step idempotent on both fresh and legacy files):
+/// - v0→1: baseline tables/indexes/views; backfills `threads.effort`.
+/// - v1→2: adds nullable `threads.worktree_path` (per-thread git worktree, if any).
+/// - v2→3: recreates `app_threads` in its latest shape, hiding retired columns
+///   such as `labels` without rewriting thread rows.
+/// - v3→4: adds `paired_devices.role` (`full` default; `read_only` devices may
+///   not issue mutating requests) and recreates `paired_devices` without the
+///   raw-key length check so sealed PSKs fit.
+fn migrate(db: &Connection) -> Result<()> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        bail!("Database schema version {version} is newer than this build supports ({SCHEMA_VERSION})");
+    }
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction()?;
+    if version < 1 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects (
                 id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS threads (
                 id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects(id),
@@ -51,7 +79,7 @@ impl Store {
                 id INTEGER PRIMARY KEY, thread INTEGER NOT NULL REFERENCES threads(id), model TEXT NOT NULL,
                 tokens TEXT NOT NULL, rates TEXT NOT NULL, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
             CREATE INDEX IF NOT EXISTS usage_thread ON usage(thread);
-            CREATE TABLE IF NOT EXISTS paired_devices (name TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, psk BLOB NOT NULL CHECK(length(psk)=32));
+            CREATE TABLE IF NOT EXISTS paired_devices (name TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, psk BLOB NOT NULL, role TEXT NOT NULL DEFAULT 'full');
             CREATE TABLE IF NOT EXISTS model_catalog (name TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS api_keys (env TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -60,8 +88,17 @@ impl Store {
                 recipient INTEGER NOT NULL REFERENCES threads(id), text TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 delivered_message INTEGER REFERENCES messages(id));
-            CREATE INDEX IF NOT EXISTS inbox_recipient ON thread_inbox(recipient, delivered_message, id);
-            CREATE VIEW IF NOT EXISTS app_projects AS SELECT id,name,path FROM projects;
+            CREATE INDEX IF NOT EXISTS inbox_recipient ON thread_inbox(recipient, delivered_message, id);",
+        )?;
+        // Databases made before thinking levels existed lack the column.
+        ensure_column(
+            &tx,
+            "threads",
+            "effort",
+            "ALTER TABLE threads ADD COLUMN effort TEXT NOT NULL DEFAULT ''",
+        )?;
+        tx.execute_batch(&format!(
+            "CREATE VIEW IF NOT EXISTS app_projects AS SELECT id,name,path FROM projects;
             CREATE VIEW IF NOT EXISTS app_messages AS
                 SELECT id,thread,json_extract(body,'$.role') AS role,
                     json_extract(body,'$.text') AS text,json_extract(body,'$.calls') AS calls,
@@ -69,34 +106,76 @@ impl Store {
             CREATE VIEW IF NOT EXISTS app_usage AS SELECT id,thread,model,tokens,rates,at FROM usage;
             CREATE VIEW IF NOT EXISTS app_inbox AS
                 SELECT id,sender,recipient,text,created_at,delivered_message FROM thread_inbox;
+            {APP_THREADS_VIEW_V1}
             CREATE VIEW IF NOT EXISTS app_schema AS SELECT name,sql FROM sqlite_schema
                 WHERE type='view' AND name IN
-                    ('app_projects','app_threads','app_messages','app_usage','app_inbox','app_schema');",
-        )?;
-        // Databases made before thinking levels existed lack the column.
-        let has_effort: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='effort')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_effort {
-            db.execute("ALTER TABLE threads ADD COLUMN effort TEXT NOT NULL DEFAULT ''", [])?;
-        }
+                    ('app_projects','app_threads','app_messages','app_usage','app_inbox','app_schema');"
+        ))?;
+    }
+    if version < 2 {
+        ensure_column(&tx, "threads", "worktree_path", "ALTER TABLE threads ADD COLUMN worktree_path TEXT")?;
+    }
+    if version < 3 {
         // Hide retired labels in the public view without rewriting existing thread data.
-        let has_labels: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('app_threads') WHERE name='labels')",
-            [],
-            |r| r.get(0),
+        tx.execute("DROP VIEW IF EXISTS app_threads", [])?;
+        tx.execute(APP_THREADS_VIEW, [])?;
+    }
+    if version < 4 {
+        // Device roles, and room for sealed PSKs (the old CHECK pinned length(psk)=32).
+        ensure_column(
+            &tx,
+            "paired_devices",
+            "role",
+            "ALTER TABLE paired_devices ADD COLUMN role TEXT NOT NULL DEFAULT 'full'",
         )?;
-        if has_labels {
-            let tx = db.unchecked_transaction()?;
-            tx.execute("DROP VIEW app_threads", [])?;
-            tx.execute(APP_THREADS_VIEW, [])?;
-            tx.commit()?;
-        } else {
-            db.execute(APP_THREADS_VIEW, [])?;
-        }
-        Ok(Self(db))
+        tx.execute_batch(
+            "CREATE TABLE paired_devices_new (
+                 name TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, psk BLOB NOT NULL,
+                 role TEXT NOT NULL DEFAULT 'full');
+             INSERT INTO paired_devices_new(name,id,psk,role) SELECT name,id,psk,role FROM paired_devices;
+             DROP TABLE paired_devices;
+             ALTER TABLE paired_devices_new RENAME TO paired_devices;",
+        )?;
+    }
+    tx.execute(&format!("PRAGMA user_version={SCHEMA_VERSION}"), [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Adds `column` to `table` unless present. `ddl` and both names are fixed literals.
+fn ensure_column(db: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table, column],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        db.execute(ddl, [])?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn open(directory: &Path) -> Result<Self> {
+        std::fs::create_dir_all(directory)?;
+        let db = Connection::open(directory.join("app.sqlite"))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        migrate(&db)?;
+        let secrets_key = crate::secrets::load_or_create_key(directory)?;
+        Ok(Self(db, secrets_key))
+    }
+
+    /// Seals bytes for storage (device PSKs). The paired device row format is
+    /// opaque outside this module; see [`Self::open_sealed_or_raw`].
+    pub(crate) fn seal_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        crate::secrets::seal(&self.1, plaintext)
+    }
+
+    /// Opens bytes sealed by [`Self::seal_bytes`], falling back to the raw bytes
+    /// for rows paired before sealing existed (they are resealed on next pairing).
+    pub(crate) fn open_sealed_or_raw(&self, stored: &[u8]) -> Vec<u8> {
+        crate::secrets::open(&self.1, stored).unwrap_or_else(|_| stored.to_vec())
     }
 
     pub fn cached_models(&self) -> Result<Vec<crate::model::Model>> {
@@ -107,13 +186,20 @@ impl Store {
             .collect()
     }
 
-    /// Keys saved from settings. No public `app_` view exposes this table.
+    /// Keys saved from settings, unsealed. Legacy plaintext rows (saved before
+    /// sealing) are read as-is and resealed the next time they are saved.
+    /// No public `app_` view exposes this table.
     pub fn api_keys(&self) -> Result<std::collections::BTreeMap<String, String>> {
-        self.0
-            .prepare("SELECT env,value FROM api_keys")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .map(|row| Ok(row?))
-            .collect()
+        let mut statement = self.0.prepare("SELECT env,value FROM api_keys")?;
+        let mut rows = statement.query([])?;
+        let mut keys = std::collections::BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let env: String = row.get(0)?;
+            let value: String = row.get(1)?;
+            let value = crate::secrets::open_text(&self.1, &value).unwrap_or(value);
+            keys.insert(env, value);
+        }
+        Ok(keys)
     }
 
     /// The fallback order saved from settings, if one was.
@@ -137,9 +223,10 @@ impl Store {
         if value.trim().is_empty() {
             self.0.execute("DELETE FROM api_keys WHERE env=?1", [env])?;
         } else {
+            let sealed = crate::secrets::seal_text(&self.1, value.trim())?;
             self.0.execute(
                 "INSERT INTO api_keys(env,value) VALUES (?1,?2) ON CONFLICT(env) DO UPDATE SET value=excluded.value",
-                [env, value.trim()],
+                params![env, sealed],
             )?;
         }
         Ok(())
@@ -185,7 +272,8 @@ impl Store {
         let mut statement = self
             .0
             .prepare("SELECT id,project,title,model,state,cost,effort,
-                (SELECT COALESCE(sum(json_extract(tokens,'$.unpriced_calls')),0) FROM usage WHERE usage.thread=threads.id)
+                (SELECT COALESCE(sum(json_extract(tokens,'$.unpriced_calls')),0) FROM usage WHERE usage.thread=threads.id),
+                worktree_path
                 FROM threads ORDER BY id DESC")?;
         let mut rows = statement.query([])?;
         let mut threads = Vec::new();
@@ -206,6 +294,7 @@ impl Store {
                     }
                 },
                 unpriced_calls: r.get(7)?,
+                worktree_path: r.get(8)?,
             });
         }
         Ok(threads)
@@ -601,12 +690,43 @@ impl Store {
         Ok(view)
     }
 
+    /// The isolated git worktree recorded for this thread, if one was created for it.
+    /// `None` means the thread works in the shared project directory.
+    pub fn thread_worktree_path(&self, thread: i64) -> Result<Option<String>> {
+        self.0
+            .query_row("SELECT worktree_path FROM threads WHERE id=?1", [thread], |r| {
+                Ok::<Option<String>, rusqlite::Error>(r.get(0)?)
+            })
+            .optional()?
+            .context("Thread not found")
+    }
+
+    /// Records (or clears, with `None`) this thread's isolated git worktree.
+    pub fn set_thread_worktree_path(&self, thread: i64, worktree_path: Option<&str>) -> Result<()> {
+        if self
+            .0
+            .execute("UPDATE threads SET worktree_path=?2 WHERE id=?1", params![thread, worktree_path])?
+            != 1
+        {
+            bail!("Thread not found");
+        }
+        Ok(())
+    }
+
     fn queue_thread_message(db: &Connection, sender: i64, recipient: i64, text: &str) -> Result<i64> {
         if sender == recipient {
             bail!("Choose another thread");
         }
         if text.trim().is_empty() || text.len() > 16 * 1024 {
             bail!("Thread message must contain 1–16384 bytes");
+        }
+        let project_of = |thread: i64| -> Result<i64> {
+            db.query_row("SELECT project FROM threads WHERE id=?1", [thread], |r| r.get(0))
+                .optional()?
+                .context("Thread not found")
+        };
+        if project_of(sender)? != project_of(recipient)? {
+            bail!("Threads belong to different projects; messages cannot cross projects");
         }
         db.execute(
             "INSERT INTO thread_inbox(sender,recipient,text) VALUES (?1,?2,?3)",
@@ -620,14 +740,26 @@ impl Store {
             .0
             .query_row("SELECT psk FROM paired_devices WHERE id=?1", [id], |row| row.get(0))
             .optional()?;
-        key.map(|key| key.try_into().map_err(|_| anyhow::anyhow!("Invalid stored device key"))).transpose()
+        key.map(|key| {
+            let key = self.open_sealed_or_raw(&key);
+            key.try_into().map_err(|_| anyhow::anyhow!("Invalid stored device key"))
+        })
+        .transpose()
     }
 
-    pub(crate) fn device_name(&self, id: &str) -> Result<Option<String>> {
-        Ok(self
+    /// The device's name and its daemon-assigned role, from the pairing record.
+    /// This — never anything the connecting client asserts — is authoritative
+    /// for request gating. Unknown values store as `Full` (legacy rows).
+    pub(crate) fn device_identity(&self, id: &str) -> Result<Option<(String, DeviceRole)>> {
+        let identity = self
             .0
-            .query_row("SELECT name FROM paired_devices WHERE id=?1", [id], |row| row.get(0))
-            .optional()?)
+            .query_row("SELECT name,role FROM paired_devices WHERE id=?1", [id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?;
+        Ok(identity.map(|(name, role)| {
+            (name, if role == "read_only" { DeviceRole::ReadOnly } else { DeviceRole::Full })
+        }))
     }
 }
 
@@ -952,9 +1084,10 @@ mod tests {
         let mut message = Message::text("assistant", "public reply");
         message.native = Some(json!({"private_provider_state":"secret"}));
         store.append(thread, &message)?;
-        store
-            .0
-            .execute("INSERT INTO paired_devices VALUES ('private-device','private-id',zeroblob(32))", [])?;
+        store.0.execute(
+            "INSERT INTO paired_devices(name,id,psk) VALUES ('private-device','private-id',zeroblob(32))",
+            [],
+        )?;
         store.set_api_key("TEST_API_KEY", " secret-key ")?;
         assert_eq!(store.api_keys()?["TEST_API_KEY"], "secret-key");
         store.set_api_key("TEST_API_KEY", "")?;
@@ -1011,6 +1144,8 @@ mod tests {
                  SELECT id,project,title,model,labels,state,cost AS cost_nanousd FROM threads;",
         )?;
         store.0.execute("UPDATE threads SET labels=?1 WHERE id=?2", params![r#"["legacy"]"#, id])?;
+        // Simulate a file written before versioning existed: the next open must climb the ladder.
+        store.0.execute("PRAGMA user_version=0", [])?;
         drop(store);
 
         let store = Store::open(dir.path())?;
@@ -1022,6 +1157,65 @@ mod tests {
         assert!(store.query("SELECT labels FROM app_threads", SQL_DEFAULT_BYTES).is_err());
         assert!(serde_json::to_value(store.thread(id)?)?.get("labels").is_none());
         assert!(store.create_thread(1, "new chat", "test")? > id);
+        Ok(())
+    }
+
+    #[test]
+    fn old_schema_database_migrates_without_losing_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        // Seed exactly what a pre-ladder database looked like: no `effort` or
+        // `worktree_path` columns, a retired `labels` column exposed by the view,
+        // and `user_version` still 0.
+        {
+            let db = Connection::open(dir.path().join("app.sqlite"))?;
+            db.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE);
+                 CREATE TABLE threads (
+                     id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects(id),
+                     title TEXT NOT NULL, model TEXT NOT NULL,
+                     state TEXT NOT NULL DEFAULT 'idle', cost INTEGER NOT NULL DEFAULT 0,
+                     labels TEXT NOT NULL DEFAULT '[]');
+                 CREATE TABLE messages (
+                     id INTEGER PRIMARY KEY, thread INTEGER NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
+                 CREATE VIEW app_threads AS
+                     SELECT id,project,title,model,labels,state,cost AS cost_nanousd FROM threads;",
+            )?;
+            db.execute("INSERT INTO projects VALUES (1,'legacy',?1)", [project.path().to_str().unwrap()])?;
+            db.execute_batch(
+                "INSERT INTO threads VALUES (7,1,'old chat','test','idle',42,'[\"retired\"]');",
+            )?;
+            // Inline the JSON body the way Store::append writes it.
+            db.execute(
+                "INSERT INTO messages(thread,body) VALUES (7,?1)",
+                [serde_json::to_string(&Message::text("user", "survive the upgrade"))?],
+            )?;
+        }
+
+        let store = Store::open(dir.path())?;
+        let version: i64 = store.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+        let thread = store.thread(7)?;
+        assert_eq!(thread.title, "old chat");
+        assert_eq!(thread.cost_nanousd, 42);
+        assert_eq!(thread.effort, DEFAULT_EFFORT, "missing effort falls back to the default");
+        assert_eq!(store.view(7)?.messages[0].text, "survive the upgrade");
+        assert_eq!(store.thread_worktree_path(7)?, None);
+        assert_eq!(
+            store.query("SELECT title,worktree_path FROM app_threads", SQL_DEFAULT_BYTES)?["rows"],
+            json!([["old chat", Value::Null]])
+        );
+        assert!(store.query("SELECT labels FROM app_threads", SQL_DEFAULT_BYTES).is_err());
+        // The upgraded schema is fully writable and reopening is a no-op.
+        let fresh = store.create_thread(1, "new chat", "test")?;
+        store.set_thread_worktree_path(fresh, Some("/tmp/agent-worktrees/thread-x"))?;
+        assert_eq!(store.thread_worktree_path(fresh)?.as_deref(), Some("/tmp/agent-worktrees/thread-x"));
+        drop(store);
+        let store = Store::open(dir.path())?;
+        assert_eq!(store.threads()?.len(), 2);
+        let version: i64 = store.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
         Ok(())
     }
 
@@ -1124,7 +1318,9 @@ mod tests {
         store.send_thread_message(anchor, oldest, "inbound")?;
         store.deliver_inbox(oldest)?;
         store.send_thread_message(older, anchor, "outbound")?;
-        store.send_thread_message(foreign, anchor, "keep this")?;
+        // A surviving same-project sender's message stays; a cross-project one is rejected.
+        assert!(store.send_thread_message(foreign, anchor, "keep this").is_err());
+        store.send_thread_message(newer, anchor, "keep this")?;
         store.record_usage(older, "test", &Usage { input: 12, ..Usage::default() }, &json!({}))?;
 
         assert!(store.delete_threads_below(anchor).is_err(), "a running target blocks the whole batch");
@@ -1203,6 +1399,12 @@ mod tests {
         assert!(store.send_thread_message(source, target, "").is_err());
         assert!(store.send_thread_message(source, source, "self").is_err());
         assert!(store.send_thread_message(source, 999, "missing").is_err());
+        assert!(store.send_thread_message(999, target, "missing sender").is_err());
+        // Cross-project delivery is rejected even though both threads exist.
+        store.create_project("other", dir.path().to_str().unwrap())?;
+        let outsider = store.create_thread(2, "outsider", "test")?;
+        assert!(store.send_thread_message(outsider, target, "cross-project").is_err());
+        assert!(store.send_thread_message(source, outsider, "cross-project").is_err());
         assert_eq!(store.thread(target)?.state, "idle");
         assert_eq!(store.view(target)?.messages.len(), 2);
         assert!(store.messages(target)?.is_empty());
