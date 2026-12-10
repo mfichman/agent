@@ -1,4 +1,4 @@
-//! The full-window Settings page: provider API keys and the device connection.
+//! The full-window Settings page: provider API keys.
 use super::*;
 
 impl Workbench {
@@ -94,15 +94,6 @@ impl Workbench {
                         .pt_5()
                         .pb_7()
                         .gap_1()
-                        .when(cfg!(target_arch = "wasm32"), |settings| {
-                            settings
-                                .child(div().text_size(px(17.)).font_weight(semibold()).child("Device connection"))
-                                .child(div().text_color(p.muted).text_size(px(13.)).pb_5().child(
-                                    "This browser saves its device key in website data and reconnects automatically. \
-                                     Keep website data to stay paired. To revoke access, run agent revoke data NAME \
-                                     on the agent's computer, using the device name printed by agent pair.",
-                                ))
-                        })
                         .child(div().text_size(px(17.)).font_weight(semibold()).child("Model providers"))
                         .child(div().text_color(p.muted).text_size(px(13.)).pb_2().child(
                             "Keys are stored on the agent's computer and sent only to their provider. \
