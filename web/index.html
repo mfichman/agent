@@ -81,28 +81,17 @@
       } catch {}
     });
     window.addEventListener('agent-paired', () => { document.getElementById('pairing').hidden = true; });
-    // iOS reports a textarea's caret moves with an element-targeted
-    // selectionchange (and, in older WebKit, only the legacy select event),
-    // which GPUI's document listener can miss, so a keyboard-trackpad drag
-    // (long-pressing the spacebar) never reached the canvas editor: the
-    // cursor stayed put and the next mirror sync wrote the old selection
-    // back. Translate element selection notifications into the document
-    // selectionchange GPUI listens for. GPUI ignores events matching the
-    // selection it already has, so a notification that also reaches it
-    // natively (by bubbling) is harmless.
+    // GPUI reads the hidden textarea's caret from a document selectionchange
+    // listener. Forward iOS keyboard-trackpad notifications that it would miss.
     const iosKeyboard = /iPhone|iPad|iPod/.test(navigator.userAgent)
       || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     if (iosKeyboard) {
       const mirrorSelectionChanged = (event) => {
         const target = event.target;
-        // The pairing form's textarea is a real field, not GPUI's hidden mirror.
-        if (!target || target.tagName !== 'TEXTAREA' || target.id === 'pairing-link') return;
+        if (target !== document.activeElement || target?.tagName !== 'TEXTAREA' || target.id === 'pairing-link') return;
+        if (event.type === 'selectionchange' && event.bubbles) return;
         document.dispatchEvent(new Event('selectionchange'));
       };
-      // Capture on window catches element-targeted events even when they do
-      // not bubble to GPUI's document listener. Document-targeted events are
-      // ignored: GPUI already receives those directly, and re-dispatching
-      // them would loop.
       window.addEventListener('selectionchange', mirrorSelectionChanged, true);
       window.addEventListener('select', mirrorSelectionChanged, true);
     }

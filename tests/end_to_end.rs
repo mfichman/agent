@@ -1,20 +1,17 @@
 #![cfg(feature = "host")]
+mod common;
 use ::agent::{
     client::Agent,
     protocol::*,
-    server::{self, Config, Server},
+    server::{Config, Server},
     store::{MemoryStore, SqliteMemory, SQL_DEFAULT_BYTES},
-    wire::{Identity, RemoteAgent},
 };
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -181,34 +178,14 @@ fn remote_client_runs_a_task_and_retrieves_durable_results_without_paid_apis() -
     });
     let dir = tempfile::tempdir()?;
     let project = tempfile::tempdir()?;
-    server::init(dir.path())?;
-    let mut config = Config::load(dir.path())?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let tls = common::init(dir.path(), &[listener.local_addr()?])?;
+    common::fake_model(dir.path(), &endpoint)?;
+    let config = Config::load(dir.path())?;
     image::RgbImage::from_pixel(8, 6, image::Rgb([12, 34, 56])).save(project.path().join("pixel.png"))?;
     assert_eq!(config.max_steps, 100);
-    config.models[0].api = ::agent::model::Api::Openai;
-    config.models[0].endpoint = endpoint;
-    config.models[0].key_env.clear();
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let address = listener.local_addr()?.to_string();
-    listener.set_nonblocking(true)?;
-    let profile = dir.path().join("client.toml");
-    server::pair(dir.path(), Some("integration"), &format!("ws://{address}/rpc"), Some(&profile), None)?;
-    let server = Server::new(dir.path().into(), config)?;
-    let stopped = Arc::new(AtomicBool::new(false));
-    let stop = stopped.clone();
-    let daemon = thread::spawn(move || -> Result<()> {
-        while !stop.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((socket, _)) => server.connection(socket)?,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10))
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
-    });
-    let mut client = RemoteAgent::new(Identity::load(&profile)?)?;
+    let mut client = common::pair(dir.path(), "integration", &tls)?;
+    let serving = common::serve(Server::new(dir.path().into(), config)?, listener)?;
     assert!(matches!(
         client.call(&Request::CreateProject {
             name: "test".into(),
@@ -217,20 +194,19 @@ fn remote_client_runs_a_task_and_retrieves_durable_results_without_paid_apis() -
         Response::Ok
     ));
     let Response::Thread(view) =
-        client.call(&Request::CreateThread { project: 1, title: "task".into(), model: "sol".into() })?
+        client.call(&Request::CreateThread { project: 1, title: "task".into(), model: "fake".into() })?
     else {
         bail!("Expected new thread");
     };
     let id = view.thread.id;
-    let Response::Thread(recipient) =
-        client.call(&Request::CreateThread { project: 1, title: "recipient".into(), model: "sol".into() })?
+    let Response::Thread(recipient) = client.call(&Request::CreateThread {
+        project: 1,
+        title: "recipient".into(),
+        model: "fake".into(),
+    })?
     else {
         bail!("Expected recipient thread");
     };
-    // The fixture scripts acting calls only, so these chats skip the harness's thinking passes.
-    for thread in [id, recipient.thread.id] {
-        client.call(&Request::SetEffort { thread, effort: "low".into() })?;
-    }
     assert!(matches!(
         client
             .call(&Request::Send { thread: id, text: "Create a result and remember the decision".into() })?,
@@ -290,7 +266,7 @@ fn remote_client_runs_a_task_and_retrieves_durable_results_without_paid_apis() -
     };
     assert_eq!(kept.messages.iter().filter(|m| m.role == "thread").count(), 1);
     let Response::Thread(anchor) =
-        client.call(&Request::CreateThread { project: 1, title: "keep".into(), model: "sol".into() })?
+        client.call(&Request::CreateThread { project: 1, title: "keep".into(), model: "fake".into() })?
     else {
         bail!("Expected new thread");
     };
@@ -300,8 +276,7 @@ fn remote_client_runs_a_task_and_retrieves_durable_results_without_paid_apis() -
         bail!("Expected project overview");
     };
     assert_eq!(remaining.threads.iter().map(|t| t.id).collect::<Vec<_>>(), [thread]);
-    stopped.store(true, Ordering::Relaxed);
-    daemon.join().unwrap()?;
+    drop(serving);
     fixture.join().unwrap()?;
     Ok(())
 }
@@ -312,18 +287,16 @@ fn agent_spawns_an_idle_thread_and_an_independent_run_with_an_attributed_handoff
     api.set_nonblocking(true)?;
     let dir = tempfile::tempdir()?;
     let project = tempfile::tempdir()?;
-    server::init(dir.path())?;
-    let mut config = Config::load(dir.path())?;
-    config.models[0].api = ::agent::model::Api::Openai;
-    config.models[0].endpoint = format!("http://{}/chat/completions", api.local_addr()?);
-    config.models[0].key_env.clear();
+    common::init(dir.path(), &["127.0.0.1:0".parse()?])?;
+    common::fake_model(dir.path(), &format!("http://{}/chat/completions", api.local_addr()?))?;
+    let config = Config::load(dir.path())?;
     let server = Server::new(dir.path().into(), config)?;
     server.handle(Request::CreateProject {
         name: "test".into(),
         path: project.path().to_str().unwrap().into(),
     })?;
     let Response::Thread(parent) =
-        server.handle(Request::CreateThread { project: 1, title: "parent".into(), model: "sol".into() })?
+        server.handle(Request::CreateThread { project: 1, title: "parent".into(), model: "fake".into() })?
     else {
         bail!("Expected parent thread");
     };
@@ -402,7 +375,7 @@ fn agent_spawns_an_idle_thread_and_an_independent_run_with_an_attributed_handoff
         let info = overview.threads.iter().find(|t| t.id == id).unwrap();
         assert_eq!(info.title, title);
         assert_eq!(info.project, 1);
-        assert_eq!(info.model, "sol");
+        assert_eq!(info.model, "fake");
         assert_eq!(info.effort, "low");
     }
     Ok(())
@@ -414,11 +387,9 @@ fn same_project_threads_can_run_concurrently_up_to_the_daemon_limit() -> Result<
     api.set_nonblocking(true)?;
     let dir = tempfile::tempdir()?;
     let project = tempfile::tempdir()?;
-    server::init(dir.path())?;
-    let mut config = Config::load(dir.path())?;
-    config.models[0].api = ::agent::model::Api::Openai;
-    config.models[0].endpoint = format!("http://{}/chat/completions", api.local_addr()?);
-    config.models[0].key_env.clear();
+    common::init(dir.path(), &["127.0.0.1:0".parse()?])?;
+    common::fake_model(dir.path(), &format!("http://{}/chat/completions", api.local_addr()?))?;
+    let config = Config::load(dir.path())?;
     let server = Server::new(dir.path().into(), config)?;
     server.handle(Request::CreateProject {
         name: "test".into(),
@@ -429,7 +400,7 @@ fn same_project_threads_can_run_concurrently_up_to_the_daemon_limit() -> Result<
         let Response::Thread(view) = server.handle(Request::CreateThread {
             project: 1,
             title: format!("Chat {i}"),
-            model: "sol".into(),
+            model: "fake".into(),
         })?
         else {
             bail!("Expected new thread");
@@ -500,18 +471,16 @@ fn cancelled_run_pauses_its_queue_until_explicit_resume_even_after_restart() -> 
     api.set_nonblocking(true)?;
     let dir = tempfile::tempdir()?;
     let project = tempfile::tempdir()?;
-    server::init(dir.path())?;
-    let mut config = Config::load(dir.path())?;
-    config.models[0].api = ::agent::model::Api::Openai;
-    config.models[0].endpoint = format!("http://{}/chat/completions", api.local_addr()?);
-    config.models[0].key_env.clear();
+    common::init(dir.path(), &["127.0.0.1:0".parse()?])?;
+    common::fake_model(dir.path(), &format!("http://{}/chat/completions", api.local_addr()?))?;
+    let config = Config::load(dir.path())?;
     let server = Server::new(dir.path().into(), config.clone())?;
     server.handle(Request::CreateProject {
         name: "test".into(),
         path: project.path().to_str().unwrap().into(),
     })?;
     let Response::Thread(view) =
-        server.handle(Request::CreateThread { project: 1, title: "task".into(), model: "sol".into() })?
+        server.handle(Request::CreateThread { project: 1, title: "task".into(), model: "fake".into() })?
     else {
         bail!("Expected thread")
     };

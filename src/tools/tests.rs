@@ -1,0 +1,324 @@
+use super::*;
+use crate::store::SqliteMemory;
+
+#[test]
+fn run_scrubs_api_key_env_but_preserves_path() -> Result<()> {
+    #[cfg(windows)]
+    let (program, args): (&str, Vec<String>) = (
+        "powershell",
+        vec![
+            "-NoProfile".into(),
+            "-Command".into(),
+            // Angle brackets make a missing/empty variable visible: PowerShell
+            // prints no line at all for a bare $null expression.
+            "'<' + [Environment]::GetEnvironmentVariable('AGENT_TEST_SENTINEL_API_KEY') + '>'; $env:PATH"
+                .into(),
+        ],
+    );
+    #[cfg(unix)]
+    let (program, args): (&str, Vec<String>) =
+        ("sh", vec!["-c".into(), "printf '<%s>\\n%s\\n' \"$AGENT_TEST_SENTINEL_API_KEY\" \"$PATH\"".into()]);
+    #[cfg(not(any(windows, unix)))]
+    return Ok(());
+
+    std::env::set_var("AGENT_TEST_SENTINEL_API_KEY", "sentinel-secret-xyz");
+    let output = run(Path::new("."), program, &args, 10, &AtomicBool::new(false));
+    std::env::remove_var("AGENT_TEST_SENTINEL_API_KEY");
+    let output = output?;
+    let parsed: Value = serde_json::from_str(&output)?;
+    let stdout = parsed["stdout"].as_str().unwrap_or_default();
+    assert!(!stdout.contains("sentinel-secret-xyz"), "API key leaked to child: {stdout}");
+    let mut lines = stdout.lines();
+    assert_eq!(lines.next().unwrap_or_default().trim(), "<>", "sentinel var present: {stdout}");
+    assert!(!lines.next().unwrap_or_default().trim().is_empty(), "PATH lost: {stdout}");
+    Ok(())
+}
+
+#[test]
+fn sql_tools_return_valid_json_with_default_and_explicit_budgets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let store = crate::store::Store::open(&root)?;
+    let mut memory = SqliteMemory::open(&root.join("memory.sqlite"))?;
+    let cancelled = AtomicBool::new(false);
+    let mut tools = Tools {
+        root: &root,
+        memory: &mut memory,
+        app: &std::sync::Mutex::new(store),
+        thread: 1,
+        cancelled: &cancelled,
+        clients: &crate::connected_clients::ConnectedClients::default(),
+        spawn_thread: None,
+    };
+    let sql = "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<150)
+            SELECT x,printf('%0500d',x) AS preview FROM n";
+    for name in ["app_sql", "memory_sql"] {
+        for budget in [None, Some(SQL_MIN_BYTES), Some(SQL_MAX_BYTES)] {
+            let mut arguments =
+                if name == "app_sql" { json!({"sql":sql}) } else { json!({"statements":[sql]}) };
+            if let Some(budget) = budget {
+                arguments["max_bytes"] = json!(budget);
+            }
+            let output = tools.call(&ToolCall { id: "sql".into(), name: name.into(), arguments })?;
+            assert!(output.text.len() <= budget.unwrap_or(SQL_DEFAULT_BYTES));
+            let result: Value = serde_json::from_str(&output.text)?;
+            let result = if name == "memory_sql" { &result[0] } else { &result };
+            assert!(!result["rows"].as_array().unwrap().is_empty());
+            assert_eq!(result["truncated"], true);
+            if budget == Some(SQL_MAX_BYTES) {
+                assert!(output.text.len() > SQL_DEFAULT_BYTES);
+            }
+        }
+        for invalid in
+            [json!(-1), json!(0), json!(1023), json!(32769), json!(1.5), json!("8192"), Value::Null]
+        {
+            let arguments = if name == "app_sql" {
+                json!({"sql":sql,"max_bytes":invalid})
+            } else {
+                json!({"statements":["CREATE TABLE forbidden(n)"],"max_bytes":invalid})
+            };
+            let error = tools.call(&ToolCall { id: "sql".into(), name: name.into(), arguments });
+            assert!(error.err().unwrap().to_string().contains("max_bytes must be an integer"));
+        }
+    }
+    assert_eq!(
+        memory.sql(&["SELECT name FROM sqlite_schema".into()], SQL_DEFAULT_BYTES)?[0]["rows"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn app_tools_bind_the_sender_to_the_current_thread() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let store = crate::store::Store::open(&root)?;
+    store.create_project("project", root.to_str().unwrap())?;
+    let sender = store.create_thread(1, "sender", "test")?;
+    let recipient = store.create_thread(1, "recipient", "test")?;
+    let mut memory = SqliteMemory::open(&root.join("memory.sqlite"))?;
+    let cancelled = AtomicBool::new(false);
+    let mut tools = Tools {
+        root: &root,
+        memory: &mut memory,
+        app: &std::sync::Mutex::new(store),
+        thread: sender,
+        cancelled: &cancelled,
+        clients: &crate::connected_clients::ConnectedClients::default(),
+        spawn_thread: None,
+    };
+    let receipt: Value = serde_json::from_str(
+        &tools
+            .call(&ToolCall {
+                id: "send".into(),
+                name: "send_thread_message".into(),
+                arguments: json!({"thread_id":recipient,"text":"hello","sender":999}),
+            })?
+            .text,
+    )?;
+    assert_eq!(receipt["sender"], sender);
+    let state: Value = serde_json::from_str(
+        &tools
+            .call(&ToolCall {
+                id: "query".into(),
+                name: "app_sql".into(),
+                arguments: json!({"sql":"SELECT sender,recipient,text FROM app_inbox"}),
+            })?
+            .text,
+    )?;
+    assert_eq!(state["rows"], json!([[sender, recipient, "hello"]]));
+    Ok(())
+}
+
+#[test]
+fn read_file_budget_applies_to_explicit_counts_and_resumes_on_whole_lines() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let mut memory = SqliteMemory::open(&root.join("memory.sqlite"))?;
+    let store = crate::store::Store::open(&root)?;
+    let mut tools = Tools {
+        root: &root,
+        memory: &mut memory,
+        app: &std::sync::Mutex::new(store),
+        thread: 1,
+        cancelled: &AtomicBool::new(false),
+        clients: &crate::connected_clients::ConnectedClients::default(),
+        spawn_thread: None,
+    };
+    let line = "🦀".repeat(150);
+    std::fs::write(root.join("a.txt"), format!("{line}\r\n").repeat(70))?;
+    let mut read = |arguments| {
+        tools.call(&ToolCall { id: "read".into(), name: "read_file".into(), arguments }).map(|out| out.text)
+    };
+    let page = read(json!({"path":"a.txt","start_line":3,"line_count":48}))?;
+    let expected = |range: std::ops::RangeInclusive<usize>| -> String {
+        range.map(|i| format!("{i}: {line}\n")).collect()
+    };
+    assert!(page.len() <= READ_FILE_DEFAULT_BYTES);
+    assert_eq!(
+        page,
+        expected(3..=15) + "[read_file byte limit; continue with start_line=16, line_count=35]\n"
+    );
+    let rest = read(json!({"path":"a.txt","start_line":16,"line_count":35,"max_bytes":READ_FILE_MAX_BYTES}))?;
+    assert_eq!(rest, expected(16..=50));
+    let all = read(json!({"path":"a.txt","start_line":3,"line_count":48,"max_bytes":READ_FILE_MAX_BYTES}))?;
+    assert_eq!(all, expected(3..=50));
+    let capped = read(json!({"path":"a.txt","line_count":70,"max_bytes":READ_FILE_MAX_BYTES}))?;
+    assert!(capped.len() <= READ_FILE_MAX_BYTES);
+    assert_eq!(
+        capped,
+        expected(1..=54) + "[read_file byte limit; continue with start_line=55, line_count=16]\n"
+    );
+    assert!(read(json!({"path":"../a.txt"})).is_err());
+    assert!(read(json!({"path":root.join("a.txt")})).is_err());
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir()?;
+        let target = outside.path().join("outside.txt");
+        std::fs::write(&target, "outside")?;
+        std::os::unix::fs::symlink(target, root.join("link.txt"))?;
+        assert!(read(json!({"path":"link.txt"})).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn read_file_does_not_split_or_loop_on_oversized_lines() -> Result<()> {
+    let line = "é".repeat(5000);
+    let content = format!("first\n{line}\nlast");
+    assert_eq!(
+        numbered_file_page(&content, 1, 3, READ_FILE_DEFAULT_BYTES)?,
+        "1: first\n[read_file byte limit; continue with start_line=2, line_count=2]\n"
+    );
+    let error = numbered_file_page(&content, 2, 2, READ_FILE_DEFAULT_BYTES).unwrap_err().to_string();
+    assert!(error.contains("start_line=2, line_count=1, and max_bytes=10004"));
+    assert_eq!(numbered_file_page(&content, 2, 1, 10004)?, format!("2: {line}\n"));
+    assert_eq!(numbered_file_page(&content, 2, 3, READ_FILE_MAX_BYTES)?, format!("2: {line}\n3: last\n"));
+    let error = numbered_file_page(&"z".repeat(READ_FILE_MAX_BYTES), 1, 1, READ_FILE_MAX_BYTES)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Use run to inspect the line in smaller chunks"));
+    Ok(())
+}
+
+#[test]
+fn read_file_makes_room_for_footer_only_when_clipped() -> Result<()> {
+    let a = "a".repeat(700);
+    let b = "b".repeat(316);
+    let c = "c".repeat(30);
+    let content = format!("{a}\n{b}\n{c}");
+    assert_eq!(numbered_file_page(&content, 1, 2, 1024)?, format!("1: {a}\n2: {b}\n"));
+    assert_eq!(
+        numbered_file_page(&content, 1, 3, 1024)?,
+        format!("1: {a}\n[read_file byte limit; continue with start_line=2, line_count=2]\n")
+    );
+    let wide = "#".repeat(1020);
+    let content = format!("{wide}\nnext");
+    let error = numbered_file_page(&content, 1, 2, 1024).unwrap_err().to_string();
+    assert!(error.contains("line_count=1, then resume at start_line=2, line_count=1"));
+    assert_eq!(numbered_file_page(&content, 1, 1, 1024)?, format!("1: {wide}\n"));
+    Ok(())
+}
+
+#[test]
+fn read_file_validates_the_byte_budget() -> Result<()> {
+    let read_file_budget =
+        |args: &Value| max_bytes(args, READ_FILE_DEFAULT_BYTES, READ_FILE_MIN_BYTES, READ_FILE_MAX_BYTES);
+    assert_eq!(read_file_budget(&json!({}))?, READ_FILE_DEFAULT_BYTES);
+    assert_eq!(read_file_budget(&json!({"max_bytes":READ_FILE_MIN_BYTES}))?, READ_FILE_MIN_BYTES);
+    assert_eq!(read_file_budget(&json!({"max_bytes":READ_FILE_MAX_BYTES}))?, READ_FILE_MAX_BYTES);
+    for budget in [json!(1023), json!(32769), json!(null), json!("8192"), json!(-1), json!(8192.5)] {
+        assert!(read_file_budget(&json!({"max_bytes":budget})).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn edits_are_unique_and_paths_stay_inside_project() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let mut memory = SqliteMemory::open(&root.join("memory.sqlite"))?;
+    let store = crate::store::Store::open(&root)?;
+    let cancelled = AtomicBool::new(false);
+    let mut tools = Tools {
+        root: &root,
+        memory: &mut memory,
+        app: &std::sync::Mutex::new(store),
+        thread: 1,
+        cancelled: &cancelled,
+        clients: &crate::connected_clients::ConnectedClients::default(),
+        spawn_thread: None,
+    };
+    let call = |name: &str, arguments| ToolCall { id: "a".into(), name: name.into(), arguments };
+    tools.call(&call("edit_file", json!({"path":"a.txt","old":"","new":"one one"})))?;
+    assert!(tools.call(&call("edit_file", json!({"path":"a.txt","old":"one","new":"two"}))).is_err());
+    assert!(tools.call(&call("edit_file", json!({"path":"../outside","old":"","new":"x"}))).is_err());
+    tools.call(&call("edit_file", json!({"path":"a.txt","old":"one one","new":"two"})))?;
+    assert_eq!(std::fs::read_to_string(root.join("a.txt"))?, "two");
+    assert!(tools.call(&call("search", json!({"pattern":"two"})))?.text.contains("a.txt:1:two"));
+    Ok(())
+}
+#[test]
+fn view_image_routes_only_regular_images_inside_the_project() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let mut memory = SqliteMemory::open(&root.join("memory.sqlite"))?;
+    let store = crate::store::Store::open(&root)?;
+    let mut tools = Tools {
+        root: &root,
+        memory: &mut memory,
+        app: &std::sync::Mutex::new(store),
+        thread: 1,
+        cancelled: &AtomicBool::new(false),
+        clients: &crate::connected_clients::ConnectedClients::default(),
+        spawn_thread: None,
+    };
+    ::image::RgbImage::new(2200, 4).save(root.join("wide.png"))?;
+    std::fs::write(root.join("broken.png"), b"\x89PNG\r\n\x1a\n")?;
+    std::fs::File::create(root.join("large.png"))?.set_len(17 * 1024 * 1024)?;
+    let mut view = |path: &str| {
+        tools.call(&ToolCall {
+            id: "image".into(),
+            name: "view_image".into(),
+            arguments: json!({"path": path}),
+        })
+    };
+    let output = view("wide.png")?;
+    assert!(output.text.contains("2048×4; original 2200×4"));
+    assert_eq!(output.image.unwrap().mime_type, "image/png");
+    for path in [".", "../wide.png", "missing.png", "broken.png", "large.png"] {
+        assert!(view(path).is_err(), "accepted {path}");
+    }
+    assert!(view(root.join("wide.png").to_str().unwrap()).is_err());
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir()?;
+        let target = outside.path().join("outside.png");
+        std::fs::copy(root.join("wide.png"), &target)?;
+        std::os::unix::fs::symlink(target, root.join("link.png"))?;
+        assert!(view("link.png").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn process_output_and_cancellation_are_bounded() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(windows)]
+    let (program, args) =
+        ("powershell", vec!["-NoProfile".into(), "-Command".into(), "Write-Output hello".into()]);
+    #[cfg(not(windows))]
+    let (program, args) = ("sh", vec!["-c".into(), "printf hello".into()]);
+    let result: Value = serde_json::from_str(&run(dir.path(), program, &args, 10, &AtomicBool::new(false))?)?;
+    assert_eq!(result["exit_code"], 0);
+    assert!(result["stdout"].as_str().unwrap().contains("hello"));
+    #[cfg(windows)]
+    let args = vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Seconds 30".into()];
+    #[cfg(not(windows))]
+    let args = vec!["-c".into(), "sleep 30".into()];
+    let start = Instant::now();
+    let result: Value = serde_json::from_str(&run(dir.path(), program, &args, 1, &AtomicBool::new(false))?)?;
+    assert_eq!(result["stopped"], true);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    Ok(())
+}

@@ -1,15 +1,15 @@
 #![cfg(all(feature = "host", feature = "ui"))]
-
+mod common;
 use agent::{
     client::Agent,
+    model::PROVIDERS,
     protocol::{Request, Response},
-    server::Config,
     wire::{Identity, RemoteAgent},
 };
 use anyhow::{Context, Result};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpStream},
+    io::{BufRead, BufReader},
+    net::SocketAddr,
     process::{Child, Command, Stdio},
     sync::mpsc,
     time::Duration,
@@ -24,72 +24,69 @@ impl Drop for Daemon {
     }
 }
 
-fn http(address: SocketAddr, request: &str) -> Result<String> {
-    let mut socket = TcpStream::connect(address)?;
-    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-    write!(socket, "{request}\r\nHost: {address}\r\nConnection: close\r\n\r\n")?;
-    let mut response = String::new();
-    socket.read_to_string(&mut response)?;
-    Ok(response)
-}
-
 #[test]
 fn copied_executable_serves_embedded_ui_pairs_and_revokes_without_sidecars() -> Result<()> {
     let cwd = tempfile::tempdir()?;
     let executable = cwd.path().join(format!("agent{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(env!("CARGO_BIN_EXE_agent"), &executable)?;
     let run = |args: &[&str]| Command::new(&executable).current_dir(cwd.path()).args(args).output();
-    let initialized = run(&["init", "data"])?;
-    assert!(initialized.status.success());
+    assert!(run(&["init", "data"])?.status.success());
     let data = cwd.path().join("data");
-    let mut config = Config::load(&data)?;
-    config.listen = "127.0.0.1:0".into();
-    std::fs::write(data.join("config.toml"), toml::to_string_pretty(&config)?)?;
+    let tls = common::certify(&data, &["127.0.0.1:0".parse()?])?;
     let mut command = Command::new(&executable);
     command.current_dir(cwd.path()).args(["serve", "data"]).stdout(Stdio::piped());
-    for model in &config.models {
-        if !model.key_env.is_empty() {
-            command.env_remove(&model.key_env);
-        }
+    for provider in PROVIDERS {
+        command.env_remove(provider.key_env);
     }
     let mut daemon = Daemon(command.spawn()?);
     let stdout = daemon.0.stdout.take().context("Missing daemon stdout")?;
     let (listening, addresses) = mpsc::channel();
-    let reader = std::thread::spawn(move || -> Result<()> {
-        for line in BufReader::new(stdout).lines() {
-            if let Some((address, _)) = line?.strip_prefix("Listening on ").and_then(|s| s.split_once(' ')) {
-                listening.send(address.parse::<SocketAddr>()?)?;
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
+            if let Some(address) = line.strip_prefix("Listening on https://").and_then(|s| s.split_once('/'))
+            {
+                let _ = listening.send(address.0.parse::<SocketAddr>().unwrap());
             }
         }
-        Ok(())
     });
     let address = addresses.recv_timeout(Duration::from_secs(10))?;
-    let page = http(address, "GET / HTTP/1.1")?;
-    assert!(page.starts_with("HTTP/1.1 200 OK\r\n"));
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .use_preconfigured_tls((*tls).clone())
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let get = |path: &str| http.get(format!("https://{address}{path}")).send();
+    let page = get("/")?.text()?;
     assert!(page.contains("Opening Agent"));
+    let script = include_str!("../web/index.html")
+        .split_once("<script>")
+        .and_then(|(_, tail)| tail.split_once("</script>"))
+        .context("Missing workbench startup script")?
+        .0;
+    assert!(
+        page.replace("\r\n", "\n").contains(&script.replace("\r\n", "\n")),
+        "Embedded browser HTML is stale. Rebuild the browser bundle first."
+    );
     let wasm = page
         .split(['\'', '"'])
         .find(|part| part.starts_with("/agent-web-") && part.ends_with(".wasm"))
         .context("Missing embedded WASM reference")?;
-    let asset = http(address, &format!("HEAD {wasm} HTTP/1.1"))?;
-    assert!(asset.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(asset.contains("Content-Type: application/wasm\r\n"));
     for (path, mime) in [
+        (wasm, "application/wasm"),
         ("/manifest.webmanifest", "application/manifest+json"),
         ("/service-worker.js", "text/javascript; charset=utf-8"),
         ("/icon-192.png", "image/png"),
         ("/icon.png", "image/png"),
     ] {
-        let asset = http(address, &format!("HEAD {path} HTTP/1.1"))?;
-        assert!(asset.starts_with("HTTP/1.1 200 OK\r\n"), "{path}");
-        assert!(asset.contains(&format!("Content-Type: {mime}\r\n")));
+        let asset = get(path)?;
+        assert_eq!(asset.status(), 200, "{path}");
+        assert_eq!(asset.headers()["content-type"], mime);
     }
-    let endpoint = format!("ws://{address}/rpc");
-    let paired = run(&["pair", "data", "phone", &endpoint])?;
+    let paired = run(&["pair", "data", "phone"])?;
     assert!(paired.status.success(), "{}", String::from_utf8_lossy(&paired.stderr));
     let stdout = String::from_utf8(paired.stdout)?;
     let link = stdout.lines().find(|line| line.contains("/#pair=")).context("Missing QR link")?;
-    let mut agent = RemoteAgent::new(Identity::parse(link)?)?;
+    let mut agent = RemoteAgent::new(Identity::parse(link)?)?.trusting(tls.clone()).connect_at(address);
     assert!(matches!(agent.call(&Request::List)?, Response::Overview(_)));
     assert!(run(&["revoke", "data", "phone"])?.status.success());
     assert!(agent.call(&Request::List).is_err());
@@ -99,6 +96,6 @@ fn copied_executable_serves_embedded_ui_pairs_and_revokes_without_sidecars() -> 
     let help = run(&["help"])?;
     assert!(String::from_utf8(help.stdout)?.contains("agent [ui [DATA]]"));
     drop(daemon);
-    reader.join().expect("Reading daemon output panicked")?;
+    reader.join().expect("Reading daemon output panicked");
     Ok(())
 }

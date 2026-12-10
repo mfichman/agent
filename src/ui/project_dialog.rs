@@ -1,11 +1,7 @@
-//! A folder picker in the style of Zed's: type a path and the folders inside it are listed and
-//! narrowed as you type. The daemon lists the folders, so this browses the agent's computer,
-//! wherever that is. Tab or a click opens a folder; Enter chooses it; Escape cancels.
-use super::{palette, Palette};
+use super::{palette, semibold};
 use crate::protocol::Directory;
 use gpui::{
-    div, prelude::*, px, Context, Entity, EventEmitter, MouseButton, ScrollHandle, SharedString,
-    Subscription, Window,
+    div, prelude::*, px, App, Context, Entity, EventEmitter, MouseButton, ScrollHandle, Subscription, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -14,43 +10,51 @@ use gpui_component::{
     v_flex, Disableable, Icon, IconName, Sizable,
 };
 
-pub enum PickerEvent {
-    /// List this folder; the reply comes back through `show`.
+pub(super) enum ProjectDialogEvent {
     List(String),
-    Chosen(String),
-    Dismissed,
+    Submit { name: String, path: String },
+    Cancel,
 }
 
-pub struct FolderPicker {
+pub(super) struct ProjectDialog {
     query: Entity<InputState>,
+    name: Entity<InputState>,
     /// The folder whose listing is wanted, as typed, ending with a separator.
     requested: String,
     listing: Option<Directory>,
     error: Option<String>,
     selected: usize,
     scroll: ScrollHandle,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
-impl EventEmitter<PickerEvent> for FolderPicker {}
+impl EventEmitter<ProjectDialogEvent> for ProjectDialog {}
 
-impl FolderPicker {
+impl ProjectDialog {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Folder on the agent's computer"));
-        let subscription =
-            cx.subscribe_in(&query, window, |this, _, event: &InputEvent, _, cx| match event {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Path on the agent's computer"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Defaults to the folder name"));
+        let subscriptions = [
+            cx.subscribe_in(&query, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.changed(cx),
-                InputEvent::PressEnter { .. } => this.confirm(cx),
+                InputEvent::PressEnter { .. } => this.choose_folder(window, cx),
                 _ => {}
-            });
+            }),
+            cx.subscribe_in(&name, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit(cx);
+                }
+            }),
+        ];
         Self {
             query,
+            name,
             requested: String::new(),
             listing: None,
             error: None,
             selected: 0,
             scroll: ScrollHandle::new(),
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -60,11 +64,12 @@ impl FolderPicker {
         self.listing = None;
         self.error = None;
         self.selected = 0;
+        self.name.update(cx, |state, cx| state.set_value("", window, cx));
         self.query.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus(window, cx);
         });
-        cx.emit(PickerEvent::List(String::new()));
+        cx.emit(ProjectDialogEvent::List(String::new()));
     }
 
     pub fn show(&mut self, listing: Directory, window: &mut Window, cx: &mut Context<Self>) {
@@ -120,7 +125,7 @@ impl FolderPicker {
         if !folder.is_empty() && !same_folder(&folder, &self.requested) {
             self.requested = folder.clone();
             self.error = None;
-            cx.emit(PickerEvent::List(folder));
+            cx.emit(ProjectDialogEvent::List(folder));
         }
         self.select(0, cx);
     }
@@ -139,20 +144,34 @@ impl FolderPicker {
         self.changed(cx);
     }
 
-    /// Chooses the highlighted folder, or the typed folder itself when no name is being typed.
-    fn confirm(&mut self, cx: &mut Context<Self>) {
+    fn choose_folder(&self, window: &mut Window, cx: &mut Context<Self>) {
         let (folder, typed) = self.parts(cx);
-        let path = if typed.is_empty() {
-            folder
-        } else if let Some(name) = self.matches(cx).get(self.selected) {
-            format!("{folder}{name}")
-        } else {
-            return;
-        };
-        if !path.is_empty() {
-            cx.emit(PickerEvent::Chosen(path));
+        if !typed.is_empty() {
+            if let Some(name) = self.matches(cx).get(self.selected) {
+                let path = format!("{folder}{name}");
+                self.query.update(cx, |state, cx| state.set_value(path, window, cx));
+            }
         }
+        self.name.update(cx, |state, cx| state.focus(window, cx));
     }
+
+    fn submit(&self, cx: &mut Context<Self>) {
+        let path = self.query.read(cx).value();
+        let path = path.trim();
+        if path.is_empty() {
+            return;
+        }
+        let name = self.name.read(cx).value();
+        let (name, path) = project_name_and_path(name.trim(), path);
+        cx.emit(ProjectDialogEvent::Submit { name: name.into(), path: path.into() });
+    }
+}
+
+fn project_name_and_path<'a>(name: &'a str, path: &'a str) -> (&'a str, &'a str) {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let path = if trimmed.is_empty() || trimmed.ends_with(':') { path } else { trimmed };
+    let default_name = path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path);
+    (if name.is_empty() { default_name } else { name }, path)
 }
 
 /// Paths name the same folder when they differ only in trailing separators.
@@ -160,17 +179,15 @@ fn same_folder(a: &str, b: &str) -> bool {
     a.trim_end_matches(['/', '\\']) == b.trim_end_matches(['/', '\\'])
 }
 
-use gpui::App;
-
-impl Render for FolderPicker {
+impl Render for ProjectDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p: Palette = palette(cx);
+        let p = palette(cx);
         let matches = self.matches(cx);
         let (_, typed) = self.parts(cx);
         let count = matches.len();
         let rows = matches.into_iter().enumerate().map(|(index, name)| {
             let selected = index == self.selected;
-            let open = SharedString::from(name.clone());
+            let open = name.clone();
             h_flex()
                 .id(("folder", index))
                 .h(px(30.))
@@ -193,59 +210,67 @@ impl Render for FolderPicker {
         } else {
             None
         };
-        let choose = Button::new("choose-folder")
-            .label(if typed.is_empty() { "Select this folder" } else { "Select highlighted folder" })
+        let add = Button::new("add-project")
+            .label("Add project")
             .primary()
             .small()
-            .disabled(!typed.is_empty() && count == 0)
-            .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)));
-        let cancel = Button::new("cancel-folder")
+            .disabled(self.query.read(cx).value().trim().is_empty())
+            .on_click(cx.listener(|this, _, _, cx| this.submit(cx)));
+        let cancel = Button::new("cancel-project")
             .label("Cancel")
             .ghost()
             .small()
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(PickerEvent::Dismissed)));
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectDialogEvent::Cancel)));
         v_flex()
+            .id("project-dialog")
             .w(px(560.))
             .max_w_full()
-            .p_2()
-            .gap_1()
+            .max_h_full()
+            .p_3()
+            .gap_2()
             .rounded(px(12.))
             .bg(p.raised)
             .border_1()
             .border_color(p.line)
             .shadow_lg()
-            // Clicks inside the picker don't reach the backdrop, which closes it.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // The query field binds these keys for editing; here they move through the list instead.
-            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                cx.stop_propagation();
-                let count = this.matches(cx).len();
-                if count > 0 {
-                    this.select((this.selected + 1) % count, cx);
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                cx.stop_propagation();
-                let count = this.matches(cx).len();
-                if count > 0 {
-                    this.select((this.selected + count - 1) % count, cx);
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                cx.stop_propagation();
-                if let Some(name) = this.matches(cx).get(this.selected).cloned() {
-                    this.open_folder(&name, window, cx);
-                }
-            }))
             .capture_action(cx.listener(|_, _: &Escape, _, cx| {
                 cx.stop_propagation();
-                cx.emit(PickerEvent::Dismissed);
+                cx.emit(ProjectDialogEvent::Cancel);
             }))
-            .child(Input::new(&self.query))
+            .child(div().font_weight(semibold()).child("Add project"))
+            .child(
+                div()
+                    .id("project-folder-field")
+                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                        cx.stop_propagation();
+                        let count = this.matches(cx).len();
+                        if count > 0 {
+                            this.select((this.selected + 1) % count, cx);
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                        cx.stop_propagation();
+                        let count = this.matches(cx).len();
+                        if count > 0 {
+                            this.select((this.selected + count - 1) % count, cx);
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(name) = this.matches(cx).get(this.selected) {
+                            this.open_folder(name, window, cx);
+                        } else {
+                            this.name.update(cx, |state, cx| state.focus(window, cx));
+                        }
+                    }))
+                    .child(Input::new(&self.query).aria_label("Project folder")),
+            )
             .child(
                 div()
                     .id("folders")
-                    .max_h(px(330.))
+                    .min_h_0()
+                    .max_h(px(240.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(rows)
@@ -253,13 +278,11 @@ impl Render for FolderPicker {
                         div().px_2p5().py_2().text_size(px(13.)).text_color(p.muted).child(text)
                     })),
             )
+            .child(Input::new(&self.name).aria_label("Project name"))
             .child(
                 h_flex()
-                    .pt_1()
-                    .pl_2p5()
                     .gap_2()
-                    .border_t_1()
-                    .border_color(p.line)
+                    .justify_end()
                     .child(
                         div()
                             .flex_1()
@@ -268,7 +291,10 @@ impl Render for FolderPicker {
                             .child("Tab opens a folder, Enter selects it"),
                     )
                     .child(cancel)
-                    .child(choose),
+                    .child(add),
             )
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,22 +1,21 @@
-use crate::{
-    client::{self, Client, Clients},
-    protocol::*,
-};
+//! Clients that poll the daemon, and the queries the agent sends them. A client picks up its
+//! queries when it polls and answers them in a later poll; there is no listener on the client.
+use crate::protocol::*;
 use anyhow::{bail, Context, Result};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Default)]
-pub struct ConnectedClients(Mutex<HashMap<String, Arc<RemoteClient>>>);
+/// A client that has not polled for this long is gone.
+const LEASE: Duration = Duration::from_secs(10);
 
-struct RemoteClient {
-    state: Mutex<Session>,
+pub struct ConnectedClients {
+    sessions: Mutex<HashMap<String, Session>>,
     next_id: AtomicU64,
 }
 
@@ -26,26 +25,24 @@ struct Session {
     pending: BTreeMap<u64, (ClientQuery, mpsc::Sender<ClientResponse>)>,
 }
 
-const LEASE: Duration = Duration::from_secs(10);
+impl Session {
+    /// Only workbenches that can approve commands see approval requests.
+    fn visible(&self, query: &ClientQuery) -> bool {
+        !matches!(query.request, ClientRequest::ApproveRun { .. })
+            || self.info.capabilities.iter().any(|cap| cap == RUN_APPROVAL_CAPABILITY)
+    }
+}
+
+impl Default for ConnectedClients {
+    fn default() -> Self {
+        // IDs that differ across restarts keep a client from mistaking a new query for an old one.
+        let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+        Self { sessions: Mutex::default(), next_id: AtomicU64::new(start) }
+    }
+}
 
 impl ConnectedClients {
-    /// The daemon-assigned role of a connected device, if it is currently connected.
-    pub fn role(&self, id: &str) -> Result<DeviceRole> {
-        let clients = self.0.lock().map_err(|_| anyhow::anyhow!("Client registry lock poisoned"))?;
-        let client = clients.get(id).context("Client not connected")?;
-        let state = client.state.lock().map_err(|_| anyhow::anyhow!("Client session lock poisoned"))?;
-        if state.seen.elapsed() >= LEASE {
-            bail!("Client disconnected");
-        }
-        Ok(state.info.role)
-    }
-
-    /// Whether a connected device may issue `request` under its assigned role. Unknown or
-    /// disconnected devices may issue nothing.
-    pub fn allows(&self, id: &str, request: &Request) -> bool {
-        self.role(id).is_ok_and(|role| role.allows(request.required_role()))
-    }
-
+    /// Records a client's poll and its replies, and returns the queries waiting for it.
     pub fn poll(&self, info: ClientInfo, replies: Vec<ClientReply>) -> Result<Vec<ClientQuery>> {
         if info.platform.len() > 64
             || info.capabilities.len() > 16
@@ -54,96 +51,83 @@ impl ConnectedClients {
         {
             bail!("Invalid client poll");
         }
-        let mut clients = self.0.lock().map_err(|_| anyhow::anyhow!("Client registry lock poisoned"))?;
-        clients.retain(|_, client| {
-            client.state.lock().is_ok_and(|state| state.seen.elapsed() < LEASE || !state.pending.is_empty())
+        let mut sessions = crate::lock(&self.sessions);
+        sessions.retain(|_, session| session.seen.elapsed() < LEASE || !session.pending.is_empty());
+        let session = sessions.entry(info.id.clone()).or_insert_with(|| Session {
+            info: info.clone(),
+            seen: Instant::now(),
+            pending: BTreeMap::new(),
         });
-        let client = clients
-            .entry(info.id.clone())
-            .or_insert_with(|| {
-                Arc::new(RemoteClient {
-                    state: Mutex::new(Session {
-                        info: info.clone(),
-                        seen: Instant::now(),
-                        pending: BTreeMap::new(),
-                    }),
-                    next_id: AtomicU64::new(
-                        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64,
-                    ),
-                })
-            })
-            .clone();
-        drop(clients);
-        let mut state = client.state.lock().map_err(|_| anyhow::anyhow!("Client session lock poisoned"))?;
-        state.info = info;
-        state.seen = Instant::now();
+        session.info = info;
+        session.seen = Instant::now();
         for reply in replies {
-            if let Some((_, sender)) = state.pending.remove(&reply.id) {
+            if session.pending.get(&reply.id).is_some_and(|(query, _)| session.visible(query)) {
+                let (_, sender) = session.pending.remove(&reply.id).unwrap();
                 let _ = sender.send(reply.response);
             }
         }
-        Ok(state.pending.values().map(|(query, _)| query.clone()).collect())
+        let queries = session.pending.values().map(|(query, _)| query);
+        Ok(queries.filter(|query| session.visible(query)).cloned().collect())
     }
 }
 
-impl Clients for ConnectedClients {
-    fn list(&self) -> Result<Vec<ClientInfo>> {
-        let clients = self.0.lock().map_err(|_| anyhow::anyhow!("Client registry lock poisoned"))?;
-        let mut infos = Vec::new();
-        for client in clients.values() {
-            let state = client.state.lock().map_err(|_| anyhow::anyhow!("Client session lock poisoned"))?;
-            if state.seen.elapsed() < LEASE {
-                infos.push(state.info.clone());
-            }
-        }
+impl crate::client::Clients for ConnectedClients {
+    fn list(&self) -> Vec<ClientInfo> {
+        let sessions = crate::lock(&self.sessions);
+        let mut infos: Vec<_> =
+            sessions.values().filter(|s| s.seen.elapsed() < LEASE).map(|s| s.info.clone()).collect();
         infos.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(infos)
+        infos
     }
 
-    fn get(&self, id: &str) -> Result<Arc<dyn Client>> {
-        let clients = self.0.lock().map_err(|_| anyhow::anyhow!("Client registry lock poisoned"))?;
-        let client = clients.get(id).context("Client not connected")?;
-        if client.state.lock().map_err(|_| anyhow::anyhow!("Client session lock poisoned"))?.seen.elapsed()
-            >= LEASE
-        {
-            bail!("Client disconnected");
-        }
-        Ok(client.clone())
-    }
-}
-
-impl Client for RemoteClient {
-    fn query(&self, request: &ClientRequest, cancelled: &AtomicBool) -> Result<ClientResponse> {
-        let (sender, receiver) = mpsc::channel();
+    fn query(&self, client: &str, request: ClientRequest, cancelled: &AtomicBool) -> Result<ClientResponse> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, reply) = mpsc::channel();
         {
-            let mut state = self.state.lock().map_err(|_| anyhow::anyhow!("Client session lock poisoned"))?;
-            if state.seen.elapsed() >= LEASE {
-                bail!("Client disconnected");
-            }
+            let mut sessions = crate::lock(&self.sessions);
+            let session = sessions.get_mut(client).filter(|s| s.seen.elapsed() < LEASE);
+            let session = session.context("Client not connected")?;
             let capability = match request {
                 ClientRequest::State => "state",
                 ClientRequest::Ask { .. } => "ask",
+                ClientRequest::ApproveRun { .. } => RUN_APPROVAL_CAPABILITY,
             };
-            if !state.info.capabilities.iter().any(|s| s == capability) {
+            if !session.info.capabilities.iter().any(|s| s == capability) {
                 bail!("Client does not support {capability}");
             }
-            if state.pending.len() >= 16 {
+            if session.pending.len() >= 16 {
                 bail!("Client already has 16 pending queries");
             }
-            state.pending.insert(id, (ClientQuery { id, request: request.clone() }, sender));
+            session.pending.insert(id, (ClientQuery { id, request: request.clone() }, sender));
         }
-        let result = client::wait_for_reply(receiver, cancelled, request.timeout(), || {
-            self.state.lock().is_ok_and(|state| state.seen.elapsed() < LEASE)
-        });
-        if let Ok(mut state) = self.state.lock() {
-            state.pending.remove(&id);
+        let online = || crate::lock(&self.sessions).get(client).is_some_and(|s| s.seen.elapsed() < LEASE);
+        let deadline = Instant::now() + request.timeout();
+        let response = loop {
+            if cancelled.load(Ordering::Relaxed) {
+                break Err(anyhow::anyhow!("Client query cancelled"));
+            }
+            if !online() {
+                break Err(anyhow::anyhow!("Client disconnected"));
+            }
+            if Instant::now() >= deadline {
+                break Err(anyhow::anyhow!("Client query timed out"));
+            }
+            match reply.recv_timeout(Duration::from_millis(100)) {
+                Ok(ClientResponse::Error(error)) => break Err(anyhow::anyhow!(error)),
+                Ok(response) => break Ok(response),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(error) => break Err(error.into()),
+            }
+        };
+        if let Some(session) = crate::lock(&self.sessions).get_mut(client) {
+            session.pending.remove(&id);
         }
-        let response = result?;
+        let response = response?;
         if !matches!(
-            (request, &response),
+            (&request, &response),
             (ClientRequest::State, ClientResponse::State { .. })
                 | (ClientRequest::Ask { .. }, ClientResponse::Answer(_))
+                | (ClientRequest::ApproveRun { .. }, ClientResponse::RunApproval { .. })
         ) {
             bail!("Client returned the wrong response kind");
         }
@@ -152,123 +136,4 @@ impl Client for RemoteClient {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::thread;
-
-    fn info(id: &str) -> ClientInfo {
-        ClientInfo {
-            id: id.into(),
-            name: id.into(),
-            platform: "test".into(),
-            capabilities: vec!["state".into(), "ask".into()],
-            role: DeviceRole::Full,
-        }
-    }
-
-    fn pending(clients: &ConnectedClients, info: ClientInfo) -> Vec<ClientQuery> {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let queries = clients.poll(info.clone(), vec![]).unwrap();
-            if !queries.is_empty() {
-                return queries;
-            }
-            assert!(Instant::now() < deadline, "Query was not queued");
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    fn replies_are_bound_to_the_client_that_received_the_query() -> Result<()> {
-        let clients = ConnectedClients::default();
-        clients.poll(info("a"), vec![])?;
-        clients.poll(info("b"), vec![])?;
-        let client = clients.get("a")?;
-        let (done, result) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            let response = client.query(
-                &ClientRequest::Ask { thread: 3, question: "Language?".into(), choices: vec![] },
-                &AtomicBool::new(false),
-            );
-            let _ = done.send(response);
-        });
-        let query = pending(&clients, info("a")).remove(0);
-        clients.poll(
-            info("b"),
-            vec![ClientReply { id: query.id, response: ClientResponse::Answer("wrong device".into()) }],
-        )?;
-        assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        clients.poll(
-            info("a"),
-            vec![ClientReply { id: query.id, response: ClientResponse::Answer("Rust".into()) }],
-        )?;
-        assert!(
-            matches!(result.recv_timeout(Duration::from_secs(2))??,ClientResponse::Answer(answer) if answer=="Rust")
-        );
-        worker.join().unwrap();
-        assert!(clients.poll(info("a"), vec![])?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn cancellation_and_disconnect_remove_pending_requests() -> Result<()> {
-        let clients = ConnectedClients::default();
-        clients.poll(info("a"), vec![])?;
-        let client = clients.get("a")?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel = cancelled.clone();
-        let worker = thread::spawn(move || client.query(&ClientRequest::State, &cancel));
-        pending(&clients, info("a"));
-        cancelled.store(true, Ordering::Relaxed);
-        assert!(worker.join().unwrap().is_err());
-        assert!(clients.poll(info("a"), vec![])?.is_empty());
-        let client = clients.0.lock().unwrap()["a"].clone();
-        client.state.lock().unwrap().seen = Instant::now() - LEASE;
-        assert!(clients.list()?.is_empty());
-        assert!(clients.get("a").is_err());
-        assert!(client.query(&ClientRequest::State, &AtomicBool::new(false)).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn device_roles_gate_requests() -> Result<()> {
-        let clients = ConnectedClients::default();
-        let mut read_only = info("ro");
-        read_only.role = DeviceRole::ReadOnly;
-        clients.poll(read_only, vec![])?;
-        assert_eq!(clients.role("ro")?, DeviceRole::ReadOnly);
-        // Read-only requests are allowed; mutating ones (incl. saving API keys) are not.
-        assert!(clients.allows("ro", &Request::List));
-        assert!(clients.allows("ro", &Request::Open { thread: 1 }));
-        assert!(clients.allows("ro", &Request::GetAttachment { thread: 1, attachment: 1 }));
-        assert!(!clients.allows("ro", &Request::Send { thread: 1, text: "hi".into() }));
-        assert!(!clients.allows("ro", &Request::SetKey { key_env: "OPENAI_API_KEY".into(), key: "x".into() }));
-        assert!(!clients.allows("ro", &Request::DeleteThread { thread: 1 }));
-        assert!(!clients.allows("unknown", &Request::List));
-        assert!(clients.role("unknown").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn capabilities_and_response_types_are_checked() -> Result<()> {
-        let clients = ConnectedClients::default();
-        let mut state_only = info("a");
-        state_only.capabilities = vec!["state".into()];
-        clients.poll(state_only.clone(), vec![])?;
-        let client = clients.get("a")?;
-        assert!(client
-            .query(
-                &ClientRequest::Ask { thread: 1, question: "?".into(), choices: vec![] },
-                &AtomicBool::new(false)
-            )
-            .is_err());
-        let worker = thread::spawn(move || client.query(&ClientRequest::State, &AtomicBool::new(false)));
-        let query = pending(&clients, state_only.clone()).remove(0);
-        clients.poll(
-            state_only,
-            vec![ClientReply { id: query.id, response: ClientResponse::Answer("wrong type".into()) }],
-        )?;
-        assert!(worker.join().unwrap().is_err());
-        Ok(())
-    }
-}
+mod tests;

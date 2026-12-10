@@ -1,16 +1,15 @@
-//! OpenAI Responses translator (also used by Meta's Responses-compatible API).
-use super::{add_thinking, content_text, BuildContext, ParsedCompletion, ProviderTranslator};
+//! OpenAI Responses, also used by DeepSeek and Meta.
+use super::{add_thinking, arguments, content_text, ApiFormat, Completion};
 use crate::protocol::{Message, ToolCall, Usage};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
-pub struct Translator;
+pub(super) struct Format;
 
-impl ProviderTranslator for Translator {
-    fn build(&self, ctx: &BuildContext<'_>) -> Value {
-        let tools = crate::tools::definitions();
-        let mut input = vec![json!({"role":"developer","content":ctx.system})];
-        for message in ctx.messages {
+impl ApiFormat for Format {
+    fn build(&self, model: &str, system: &str, messages: &[Message], max_output: u32) -> Value {
+        let mut input = vec![json!({"role":"developer","content":system})];
+        for message in messages {
             if let Some(native) = message.native.as_ref().and_then(Value::as_array) {
                 input.extend(native.iter().cloned());
             } else if message.role == "tool" {
@@ -23,16 +22,21 @@ impl ProviderTranslator for Translator {
                 };
                 input.push(json!({"type":"function_call_output","call_id":message.call_id,"output":output}));
             } else {
-                input.push(json!({"role":if message.role=="thread" {"user"} else {&message.role},"content":message.text}));
+                let role = if message.role == "thread" { "user" } else { &message.role };
+                input.push(json!({"role":role,"content":message.text}));
             }
         }
-        json!({"model":ctx.model.model,"input":input,"store":false,"include":["reasoning.encrypted_content"],"max_output_tokens":ctx.max_output,
-            "tools":tools.into_iter().map(|mut tool|{tool["type"]=json!("function");tool["strict"]=json!(false);tool}).collect::<Vec<_>>()})
+        let tools = crate::tools::definitions().into_iter().map(|mut tool| {
+            tool["type"] = json!("function");
+            tool["strict"] = json!(false);
+            tool
+        });
+        json!({"model":model,"input":input,"store":false,"include":["reasoning.encrypted_content"],
+        "max_output_tokens":max_output,"tools":tools.collect::<Vec<_>>()})
     }
 
-    fn parse(&self, value: &Value) -> Result<ParsedCompletion> {
+    fn parse(&self, value: &Value) -> Result<Completion> {
         let u = &value["usage"];
-        let count = |key: &str| u[key].as_u64().unwrap_or(0);
         let items = value["output"].as_array().context("Provider response has no output items")?;
         let mut message = Message::text("assistant", "");
         message.native = Some(json!(items));
@@ -44,43 +48,26 @@ impl ProviderTranslator for Translator {
                         add_thinking(&mut message, part["text"].as_str().unwrap_or(""));
                     }
                 }
-                Some("function_call") => {
-                    let arguments = &item["arguments"];
-                    message.calls.push(ToolCall {
-                        id: item["call_id"].as_str().context("Missing function call ID")?.into(),
-                        name: item["name"].as_str().context("Missing function name")?.into(),
-                        arguments: if let Some(text) = arguments.as_str() {
-                            serde_json::from_str(text).unwrap_or(json!(text))
-                        } else {
-                            arguments.clone()
-                        },
-                    });
-                }
+                Some("function_call") => message.calls.push(ToolCall {
+                    id: item["call_id"].as_str().context("Missing function call ID")?.into(),
+                    name: item["name"].as_str().context("Missing function name")?.into(),
+                    arguments: arguments(&item["arguments"]),
+                }),
                 _ => {}
             }
         }
-        Ok(ParsedCompletion {
-            message,
-            usage: Usage {
-                input: count("input_tokens"),
-                cached: u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
-                written: u["input_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0),
-                output: count("output_tokens"),
-                reasoning: u["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0),
-                ..Usage::default()
-            },
-            truncated: value["status"] == "incomplete",
-        })
+        let usage = Usage {
+            input: u["input_tokens"].as_u64().unwrap_or(0),
+            cached: u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+            written: u["input_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0),
+            output: u["output_tokens"].as_u64().unwrap_or(0),
+            reasoning: u["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0),
+            ..Usage::default()
+        };
+        Ok(Completion { message, usage, truncated: value["status"] == "incomplete" })
     }
 
-    fn apply_native_level(&self, body: &mut Value, level: &str) {
-        body["reasoning"]["effort"] = json!(level);
-        if body["reasoning"]["summary"].is_null() {
-            body["reasoning"]["summary"] = json!("auto");
-        }
-    }
-
-    fn forbid_tools(&self, body: &mut Value) {
-        body["tool_choice"] = json!("none");
+    fn reasoning(&self, body: &mut Value, level: &str) {
+        body["reasoning"] = json!({"effort":level,"summary":"auto"});
     }
 }

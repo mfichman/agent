@@ -1,10 +1,11 @@
 //! Async browser transport for the same GPUI workbench; never blocks the JS event loop.
 use super::{run_workbench, Action, Event, Incoming};
 use crate::{
+    client::{apply_reply, client_queries, overview, refresh_requests, ClientPoller},
     protocol::*,
     wire::{self, Identity, MAX_MESSAGE},
 };
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures::{
     channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender},
     future::{select, Either},
@@ -13,7 +14,7 @@ use futures::{
 use gloo_timers::future::TimeoutFuture;
 use gpui_web::{WebBackendPreference, WebPlatform};
 use js_sys::{ArrayBuffer, Uint8Array};
-use std::{collections::HashMap, rc::Rc, sync::mpsc};
+use std::rc::Rc;
 use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{BinaryType, MessageEvent, WebSocket};
 
@@ -95,12 +96,6 @@ fn storage() -> Result<web_sys::Storage> {
         .local_storage()
         .map_err(|_| anyhow!("Safari website storage is unavailable"))?
         .context("Browser website storage is unavailable")
-}
-
-fn page_url() -> Result<url::Url> {
-    let window = web_sys::window().context("No browser window")?;
-    let href = window.location().href().map_err(|_| anyhow!("Cannot read browser location"))?;
-    url::Url::parse(&href).map_err(|_| anyhow!("Invalid web app location"))
 }
 
 fn pairing_fragment() -> Result<Option<String>> {
@@ -191,7 +186,6 @@ impl BrowserAgent {
     fn new(profile: &str) -> Result<Self> {
         let identity = Identity::parse(profile)?;
         let endpoint = identity.endpoint()?;
-        identity.check_browser_transport(&page_url()?, &endpoint)?;
         Ok(Self { identity, endpoint })
     }
 
@@ -205,11 +199,8 @@ impl BrowserAgent {
     async fn exchange(&self, request: &Request) -> Result<Response> {
         let mut socket = Socket::new(&self.endpoint)?;
         socket.receive().await?;
-        let (state, hello) = wire::initiate(&self.identity)?;
-        socket.send(&hello)?;
-        let mut state = wire::complete(state, &socket.receive().await?)?;
-        socket.send(&wire::request(&mut state, request)?)?;
-        wire::reply(&mut state, &socket.receive().await?)
+        socket.send(&wire::request(&self.identity, request)?)?;
+        wire::reply(&socket.receive().await?)
     }
 }
 
@@ -217,60 +208,15 @@ fn event(inbox: &UnboundedSender<Incoming>, value: Event) {
     let _ = inbox.unbounded_send(Incoming::Event(value));
 }
 
-#[derive(Default)]
-struct Queries {
-    pending: HashMap<u64, mpsc::Receiver<ClientResponse>>,
-    replies: Vec<ClientReply>,
+async fn poll(agent: &BrowserAgent, poller: &mut ClientPoller) -> Result<Vec<ClientQuery>> {
+    client_queries(agent.call(&poller.request("web", &super::workbench_capabilities())).await?)
 }
 
-impl Queries {
-    async fn poll(&mut self, agent: &BrowserAgent, inbox: &UnboundedSender<Incoming>) -> Result<()> {
-        for (&id, receiver) in &self.pending {
-            if let Ok(response) = receiver.try_recv() {
-                self.replies.push(ClientReply { id, response });
-            }
-        }
-        let queries = match agent
-            .call(&Request::PollClient {
-                platform: "web".into(),
-                capabilities: vec!["state".into(), "ask".into()],
-                replies: self.replies.clone(),
-            })
-            .await?
-        {
-            Response::ClientQueries(queries) => queries,
-            Response::Error(error) => bail!(error),
-            _ => bail!("Expected client queries"),
-        };
-        self.replies.clear();
-        ensure!(queries.len() <= 16, "Too many client queries");
-        self.pending.retain(|id, _| {
-            let active = queries.iter().any(|query| query.id == *id);
-            if !active {
-                let _ = inbox.unbounded_send(Incoming::Forget(*id));
-            }
-            active
-        });
-        for query in queries {
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.pending.entry(query.id) {
-                let (reply, receiver) = mpsc::channel();
-                inbox.unbounded_send(Incoming::Query { id: query.id, request: query.request, reply })?;
-                entry.insert(receiver);
-            }
-        }
-        Ok(())
-    }
-}
-
-async fn connect(profile: &str, inbox: &UnboundedSender<Incoming>) -> Result<(BrowserAgent, Queries)> {
+async fn connect(profile: &str, inbox: &UnboundedSender<Incoming>) -> Result<(BrowserAgent, ClientPoller)> {
     let agent = BrowserAgent::new(profile)?;
-    let overview = match agent.call(&Request::List).await? {
-        Response::Overview(overview) => overview,
-        Response::Error(error) => bail!(error),
-        _ => bail!("Expected project list"),
-    };
-    let mut queries = Queries::default();
-    queries.poll(&agent, inbox).await?;
+    let overview = overview(agent.call(&Request::List).await?)?;
+    let mut poller = ClientPoller::default();
+    let queries = poll(&agent, &mut poller).await?;
     // Persist only after the daemon proves it knows this device's key. A bad QR
     // or failed connection must not replace an existing working pairing.
     let saved = storage().and_then(|storage| {
@@ -280,13 +226,16 @@ async fn connect(profile: &str, inbox: &UnboundedSender<Incoming>) -> Result<(Br
     });
     event(inbox, Event::Connected);
     event(inbox, Event::Reply(Response::Overview(overview)));
+    poller.received(queries, &|message| {
+        let _ = inbox.unbounded_send(message);
+    });
     if let Err(error) = saved {
         event(
             inbox,
             Event::Error(format!("Connected, but {error}. Allow website storage to remember this device.")),
         );
     }
-    Ok((agent, queries))
+    Ok((agent, poller))
 }
 
 async fn worker(mut actions: UnboundedReceiver<Action>, inbox: UnboundedSender<Incoming>) {
@@ -304,8 +253,7 @@ async fn worker(mut actions: UnboundedReceiver<Action>, inbox: UnboundedSender<I
         } else {
             break;
         };
-        let direct = action.is_some();
-        let requests = match action {
+        let direct = match action {
             Some(Action::Connect(profile)) => {
                 match connect(&profile, &inbox).await {
                     Ok(session) => {
@@ -324,29 +272,24 @@ async fn worker(mut actions: UnboundedReceiver<Action>, inbox: UnboundedSender<I
                 selected = None;
                 continue;
             }
-            Some(Action::Request(request @ Request::GetAttachment { .. })) => vec![request],
-            Some(Action::Request(request)) => vec![request, Request::List],
-            None => {
-                let mut requests = vec![Request::List];
-                if let Some(thread) = selected {
-                    requests.push(Request::Open { thread });
-                }
-                requests
-            }
+            Some(Action::Request(request)) => Some(request),
+            None => None,
         };
-        let Some((agent, queries)) = &mut connected else {
+        let Some((agent, poller)) = &mut connected else {
             continue;
         };
+        let (requests, direct) = refresh_requests(direct, selected);
         for request in requests {
             let reply = agent.call(&request).await;
-            if !crate::client::apply_reply(&mut selected, request, direct, reply, |reply| {
-                event(&inbox, reply)
-            }) {
+            if !apply_reply(&mut selected, request, direct, reply, |reply| event(&inbox, reply)) {
                 break;
             }
         }
-        if let Err(error) = queries.poll(agent, &inbox).await {
-            event(&inbox, Event::Error(format!("{error:#}")));
+        match poll(agent, poller).await {
+            Ok(queries) => poller.received(queries, &|message| {
+                let _ = inbox.unbounded_send(message);
+            }),
+            Err(error) => event(&inbox, Event::Error(format!("{error:#}"))),
         }
     }
 }

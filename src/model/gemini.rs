@@ -1,45 +1,44 @@
-//! Google Gemini Interactions translator.
-use super::{add_thinking, content_text, BuildContext, ParsedCompletion, ProviderTranslator};
+//! Google Gemini Interactions.
+use super::{add_thinking, arguments, content_text, ApiFormat, Completion};
 use crate::protocol::{Message, ToolCall, Usage};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
-pub struct Translator;
+pub(super) struct Format;
 
-impl ProviderTranslator for Translator {
-    fn build(&self, ctx: &BuildContext<'_>) -> Value {
-        let tools = crate::tools::definitions();
+impl ApiFormat for Format {
+    fn build(&self, model: &str, system: &str, messages: &[Message], max_output: u32) -> Value {
         let mut input = Vec::new();
-        for message in ctx.messages {
+        for message in messages {
             if let Some(native) = message.native.as_ref().and_then(Value::as_array) {
                 input.extend(native.iter().cloned());
             } else if message.role == "tool" {
-                let name = ctx
-                    .messages
-                    .iter()
-                    .flat_map(|m| &m.calls)
-                    .find(|c| Some(&c.id) == message.call_id.as_ref())
-                    .map(|c| c.name.as_str())
-                    .unwrap_or("");
+                let call =
+                    messages.iter().flat_map(|m| &m.calls).find(|c| Some(&c.id) == message.call_id.as_ref());
                 let mut result = vec![json!({"type":"text","text":message.text})];
                 if let Some(image) = &message.image {
                     result.push(
                         json!({"type":"image","mime_type":image.mime_type,"data":image.base64.as_ref()}),
                     );
                 }
+                let name = call.map_or("", |c| c.name.as_str());
                 input.push(
                     json!({"type":"function_result","name":name,"call_id":message.call_id,"result":result}),
                 );
             } else {
-                input.push(json!({"type":if message.role=="assistant" {"model_output"} else {"user_input"},"content":[{"type":"text","text":message.text}]}));
+                let kind = if message.role == "assistant" { "model_output" } else { "user_input" };
+                input.push(json!({"type":kind,"content":[{"type":"text","text":message.text}]}));
             }
         }
-        json!({"model":ctx.model.model,"system_instruction":ctx.system,"input":input,"store":false,
-            "generation_config":{"max_output_tokens":ctx.max_output},
-            "tools":tools.into_iter().map(|mut tool|{tool["type"]=json!("function");tool}).collect::<Vec<_>>()})
+        let tools = crate::tools::definitions().into_iter().map(|mut tool| {
+            tool["type"] = json!("function");
+            tool
+        });
+        json!({"model":model,"system_instruction":system,"input":input,"store":false,
+        "generation_config":{"max_output_tokens":max_output},"tools":tools.collect::<Vec<_>>()})
     }
 
-    fn parse(&self, value: &Value) -> Result<ParsedCompletion> {
+    fn parse(&self, value: &Value) -> Result<Completion> {
         let u = &value["usage"];
         let count = |key: &str| u[key].as_u64().unwrap_or(0);
         let items = value["steps"].as_array().context("Provider response has no output items")?;
@@ -53,40 +52,25 @@ impl ProviderTranslator for Translator {
                         add_thinking(&mut message, part["text"].as_str().unwrap_or(""));
                     }
                 }
-                Some("function_call") => {
-                    let arguments = &item["arguments"];
-                    message.calls.push(ToolCall {
-                        id: item["id"].as_str().context("Missing function call ID")?.into(),
-                        name: item["name"].as_str().context("Missing function name")?.into(),
-                        arguments: if let Some(text) = arguments.as_str() {
-                            serde_json::from_str(text).unwrap_or(json!(text))
-                        } else {
-                            arguments.clone()
-                        },
-                    });
-                }
+                Some("function_call") => message.calls.push(ToolCall {
+                    id: item["id"].as_str().context("Missing function call ID")?.into(),
+                    name: item["name"].as_str().context("Missing function name")?.into(),
+                    arguments: arguments(&item["arguments"]),
+                }),
                 _ => {}
             }
         }
-        Ok(ParsedCompletion {
-            message,
-            usage: Usage {
-                input: count("total_input_tokens"),
-                cached: count("total_cached_tokens"),
-                output: count("total_output_tokens") + count("total_thought_tokens"),
-                reasoning: count("total_thought_tokens"),
-                ..Usage::default()
-            },
-            truncated: value["status"] == "incomplete",
-        })
+        let usage = Usage {
+            input: count("total_input_tokens"),
+            cached: count("total_cached_tokens"),
+            output: count("total_output_tokens") + count("total_thought_tokens"),
+            reasoning: count("total_thought_tokens"),
+            ..Usage::default()
+        };
+        Ok(Completion { message, usage, truncated: value["status"] == "incomplete" })
     }
 
-    fn apply_native_level(&self, body: &mut Value, level: &str) {
+    fn reasoning(&self, body: &mut Value, level: &str) {
         body["generation_config"]["thinking_level"] = json!(level);
-    }
-
-    fn forbid_tools(&self, _body: &mut Value) {
-        // The Gemini interactions API has no tool-choice switch; the agent
-        // ignores calls made while thinking.
     }
 }

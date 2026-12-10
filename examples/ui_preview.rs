@@ -1,7 +1,7 @@
 //! Opens the real desktop window against an in-process fake `Agent`, so the UI can be tried
 //! without a daemon, keys or model calls: `cargo run --example ui_preview`.
 //! Pass `running` to show a run in progress, `unread` for a background completion, or
-//! `question` to show a question from the agent.
+//! `question` or `approval` to show a pending client request.
 use ::agent::{client::Agent, protocol::*, ui};
 use anyhow::Result;
 use serde_json::json;
@@ -34,7 +34,7 @@ impl Fake {
             id,
             project: if id < 5 { 1 } else { 2 },
             title: title.into(),
-            model: "opus".into(),
+            model: "anthropic/claude-opus-5-5".into(),
             effort: if id == 1 { "max" } else { DEFAULT_EFFORT }.into(),
             state: state.into(),
             ..Thread::default()
@@ -71,14 +71,8 @@ impl Fake {
         Self {
             overview: Overview {
                 models: vec![
-                    info("opus", "Anthropic / Claude Opus 5.5"),
-                    info("sonnet", "Anthropic / Claude Sonnet 5.5"),
-                ],
-                // Fable and Sol have no key in the preview, so they show as skipped.
-                fallback: vec![
-                    info("fable", "Anthropic / Claude Fable 5.2"),
-                    info("sol", "OpenAI / GPT-6.2 Sol"),
-                    info("opus", "Anthropic / Claude Opus 5.5"),
+                    info("anthropic/claude-opus-5-5", "Anthropic / Claude Opus 5.5"),
+                    info("anthropic/claude-sonnet-5-5", "Anthropic / Claude Sonnet 5.5"),
                 ],
                 providers: vec![
                     provider("OpenAI", "OPENAI_API_KEY", ""),
@@ -226,13 +220,6 @@ impl Agent for Fake {
                 }
                 self.view(*thread)
             }
-            Request::SetFallback { order } => {
-                let known: Vec<_> =
-                    self.overview.fallback.iter().chain(&self.overview.models).cloned().collect();
-                self.overview.fallback =
-                    order.iter().filter_map(|name| known.iter().find(|m| m.name == *name).cloned()).collect();
-                Response::Ok
-            }
             Request::SetKey { key_env, key } => {
                 for provider in &mut self.overview.providers {
                     if provider.key_env == *key_env {
@@ -281,23 +268,17 @@ impl Agent for Fake {
     }
 }
 
-/// Asks one question through the real client-query path, as a daemon would.
-struct Asking(Fake, bool);
+struct Prompting(Fake, Option<ClientRequest>);
 
-impl Agent for Asking {
+impl Agent for Prompting {
     fn call(&mut self, request: &Request) -> Result<Response> {
         if let Request::PollClient { replies, .. } = request {
-            if !self.1 && replies.is_empty() {
-                return Ok(Response::ClientQueries(vec![ClientQuery {
-                    id: 1,
-                    request: ClientRequest::Ask {
-                        thread: 1,
-                        question: "Should I keep the existing memory schema or reorganize it?".into(),
-                        choices: vec!["Keep it".into(), "Reorganize".into()],
-                    },
-                }]));
+            if !replies.is_empty() {
+                self.1 = None;
             }
-            self.1 = true;
+            if let Some(request) = &self.1 {
+                return Ok(Response::ClientQueries(vec![ClientQuery { id: 1, request: request.clone() }]));
+            }
         }
         self.0.call(request)
     }
@@ -306,7 +287,23 @@ impl Agent for Asking {
 fn main() -> Result<()> {
     let mode = std::env::args().nth(1).unwrap_or_default();
     ui::run("preview".into(), move |_| {
-        let fake = Fake::new(&mode);
-        Ok(if mode == "question" { Box::new(Asking(fake, false)) } else { Box::new(fake) })
+        let request = match mode.as_str() {
+            "question" => Some(ClientRequest::Ask {
+                thread: 1,
+                question: "Should I keep the existing memory schema or reorganize it?".into(),
+                choices: vec!["Keep it".into(), "Reorganize".into()],
+            }),
+            "approval" => Some(ClientRequest::ApproveRun {
+                thread: 1,
+                command: RunCommand {
+                    directory: "D:/Code/agent".into(),
+                    program: "cargo".into(),
+                    args: vec!["test".into(), "--locked".into(), "--features".into(), "host".into()],
+                    timeout_secs: 60,
+                },
+            }),
+            _ => None,
+        };
+        Ok(Box::new(Prompting(Fake::new(&mode), request)))
     })
 }

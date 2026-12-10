@@ -1,6 +1,6 @@
 # Agent
 
-A small coding agent in Rust. One crate, one explicit agent loop, a [GPUI](https://www.gpui.rs) workbench shared by the native and browser clients, SQLite persistence, and end-to-end encrypted MessagePack over WebSockets. Hosted model APIs use their own HTTP protocol inside the model adapter.
+A small coding agent in Rust. One crate, one explicit agent loop, a [GPUI](https://www.gpui.rs) workbench shared by the native and browser clients, SQLite persistence, and MessagePack over TLS WebSockets, authenticated by device pairing. Hosted model APIs use their own HTTP protocol inside the model adapter.
 
 The desktop and browser both run the workbench in `src/ui.rs`. A blocking native adapter and an async browser adapter carry the same requests and responses. The agent can query clients for state or ask the user a question. A client-only build excludes the daemon and its dependencies.
 
@@ -16,29 +16,31 @@ cargo build --locked --bin agent
 ./target/debug/agent
 ```
 
-The resulting `agent` executable contains the native UI, daemon, web server, WebSocket RPC server, and built browser assets. Copying that executable is sufficient to run it from another folder; it creates its persistent `data/` directory automatically. The local native UI stores its pairing in the daemon database, so it needs no `client.toml`. `agent ui [DATA]` opens the native UI and starts the daemon if needed. API keys are entered in Settings.
+The executable contains the desktop UI, daemon, and browser bundle. Copy it to another folder to run it there. The daemon serves only HTTPS, so it needs a certificate before it starts. `agent init data` writes `data/config.toml`:
 
-To run only the daemon, without opening a native window:
-
-```text
-agent serve [DATA]
+```toml
+url = "wss://pc.vpn.example.net:8443/rpc"    # what devices dial; the certificate must cover this host
+listen = ["127.0.0.1:8443", "10.25.0.4:8443"] # the desktop window dials the first
+cert = "https/fullchain.pem"                 # PEM chain, leaf first, relative to data/
+key = "https/privkey.pem"                    # its unencrypted private key
+max_steps = 100
+max_output_tokens = 32000
+run_budget_nanousd = 5_000_000_000           # $5 per run
 ```
 
-To open the native UI, using the running daemon if present:
+Put the certificate and key where `cert` and `key` point, then start the app. It stores the local desktop's pairing in the daemon database. Enter API keys in **Settings**.
 
-```text
-agent ui [DATA]
-```
+Use `agent ui [DATA]` to open the desktop UI and start the daemon if needed, or `agent serve [DATA]` to run it headless.
 
-On Windows, `start.ps1` rebuilds the optimized, compressed browser bundle, then links it into a release build of `agent.exe` and runs `agent.exe ui data`. It stops if either build fails, rather than launching an older browser build. Run it with `powershell -ExecutionPolicy Bypass -File start.ps1`. A daemon started by the UI runs in the same process and ends when that window closes; an already running headless daemon is reused.
+On Windows, `start.ps1` rebuilds the optimized, compressed browser bundle, then links it into a release build of `agent.exe` and runs `agent.exe ui data`. Run it with `powershell -ExecutionPolicy Bypass -File start.ps1`, or append `-BuildOnly` to create the executable without opening the app. A daemon started by the UI runs in the same process and ends when that window closes. The UI reuses an already running headless daemon.
 
 Project tabs sit above the conversation pane. The left sidebar starts directly below the title bar and shows only the selected project's chats. Each tab opens its latest chat on the first visit and remembers the last chat you opened and your unsent draft while the window is open. Clipmaxxer 9000 names a new chat after its first message. The window follows the OS light or dark theme. Amber marks only work in progress and questions waiting for you. Tool runs appear individually while the agent is working. When the turn ends, they fold into a single summary you can expand. Select any individual run to see its input and output.
 
 You can send follow-ups while a chat is working. Up to 16 messages per chat wait in the queue and start as separate turns in the order they were sent. Remove a message from **Queued messages** before its turn starts. If you stop the run, it fails, or the daemon restarts mid-run, unsent messages stay saved; choose **Resume queue** to continue. On the CLI, `send` queues the same way, `open` shows pending messages and their IDs, and `resume-queue` and `remove-queued` manage them.
 
-Use **+** in the title bar and choose **New project** or **New thread**. New threads go in the selected project. New project opens a folder picker: type a path and the folders inside it are listed and narrowed as you type; Tab or a click opens a folder and Enter selects it. The daemon lists the folders, so the picker browses the agent's computer even when the window runs elsewhere. After selecting a folder, review the suggested name and path in the **Add project** dialog. The project is created only when you click **Add project**.
+Use **+** in the title bar and choose **New project** or **New thread**. New threads go in the selected project. In **Add project**, pick or type a folder on the agent's computer, enter a name if you want one different from the folder name, and click **Add project**. Click or press Tab to browse into a listed folder. Enter selects the highlighted folder and moves to the name field.
 
-The title bar's **Search** button opens a dialog that matches thread titles in the selected project. Click a result or press Enter to open the first match. Open the full-window **Settings** page from the gear button and use the **X** next to its title to return to your chat.
+Open the full-window **Settings** page from the gear button and use the **X** next to its title to return to your chat.
 
 Right-click a project tab or a thread in the sidebar, choose **Delete**, and confirm. Deleting a project also deletes its threads; deleting a thread removes its conversation history. The project folder and the agent's shared memory are kept. Running threads and projects with a running thread cannot be deleted.
 
@@ -48,11 +50,11 @@ The CLI exposes the same API, for example:
 
 ```text
 agent project client.toml example /absolute/path/on/daemon
-agent thread client.toml 1 "Inspect the project" sol
+agent thread client.toml 1 "Inspect the project" openai/gpt-6.2-sol
 agent send client.toml 1 "Read AGENTS.md and explain this project."
 agent open client.toml 1
 agent cancel client.toml 1
-agent model client.toml 1 opus
+agent model client.toml 1 anthropic/claude-opus-5-5
 ```
 
 Use Windows paths on a Windows daemon. `agent help` lists all commands.
@@ -61,11 +63,17 @@ Use Windows paths on a Windows daemon. `agent help` lists all commands.
 
 `read_file` returns complete, numbered UTF-8 lines from a project-relative path. Its response budget defaults to 8 KiB even when `line_count` is set. If the budget clips the requested range, use the response's `start_line` and `line_count` to continue. Set `max_bytes` (1,024–32,768 bytes) to read more at once or to fit a long line. A line that exceeds the maximum must be inspected in smaller chunks with `run`.
 
+## Command approval
+
+Before executing a valid `run` call, the daemon sends the current request and command details to the thread's model in a separate review. The review counts toward the thread's model usage. Commands cleared by the review run automatically.
+
+When a command needs approval or the review fails, a paired desktop or browser workbench shows the thread, executable, arguments, working directory, and timeout. **Run once** approves that command. **Deny** skips it, as does stopping, disconnecting, or timing out while approval is pending. Without a compatible workbench, the daemon returns a tool error. Commands run with the daemon's OS permissions.
+
 ## Web search and image tools
 
 - `web_search(query, count?)` searches the public web using [DuckDuckGo’s HTML search](https://html.duckduckgo.com/html/) and needs no API key. It returns titles, source URLs, and short snippets (five by default, up to ten) without opening result pages. Queries go to DuckDuckGo, so leave secrets out of them. If DuckDuckGo requires human verification or rate-limits the daemon, the tool reports an error.
 - `attach_image(path, caption?)` copies a bounded image preview into the current thread. Use a project-relative PNG, JPEG, WebP, or GIF (first frame only). The preview stays available even if the original file changes or disappears, and it is removed when the thread is deleted. The tool does not send pixels to the model. Desktop and browser clients automatically fetch each preview when it comes into view in the transcript; offscreen previews do not download. Other clients can use the message’s `attachment` metadata and request the bytes with `GetAttachment { thread, attachment }`.
-- `view_image(path)` lets a vision-capable model inspect a project-relative PNG, JPEG, WebP, or GIF. Animated images supply only their first frame. The daemon bounds file and pixel sizes, resizes large images, strips metadata, and sends the pixels to the selected model endpoint. It keeps up to four recent attachments in memory during a run, does not replay them on model fallback, and stores only a text result in the transcript. Call the tool again in a later turn if the model needs the pixels again.
+- `view_image(path)` lets a vision-capable model inspect a project-relative PNG, JPEG, WebP, or GIF. Animated images supply only their first frame. The daemon bounds file and pixel sizes, resizes large images, strips metadata, and sends the pixels to the selected model endpoint. It keeps up to four recent attachments in memory during a run and stores only a text result in the transcript. Call the tool again in a later turn if the model needs the pixels again.
 
 ## Memory belongs to the agent
 
@@ -82,10 +90,10 @@ There is one memory database for every thread in every project, so what the agen
 The agent has three tools for app state and threads:
 
 - `app_sql(sql, max_bytes?)` queries projects, threads, conversation history, usage, and inboxes. Reuse known schemas; discover unfamiliar columns with `SELECT * FROM app_threads LIMIT 0` (substitute the view needed). Full definitions are available through `SELECT name,sql FROM app_schema`. Each query runs against an isolated, read-only snapshot of the public views; authentication records and opaque provider continuation data are excluded. SQL execution and results have the same bounds as memory queries.
-- `send_thread_message(thread_id, text)` queues a persistent message to another thread and returns its message ID. The harness supplies the sender's thread ID. Messages may cross projects on this daemon; they contain up to 16 KiB of text.
+- `send_thread_message(thread_id, text)` queues a persistent message to another thread and returns its message ID. The harness supplies the sender's thread ID. Both threads must be in the same project; messages contain up to 16 KiB of text.
 - `spawn_thread(title, task?)` creates a thread in the current project with the same model and thinking level. For example, ask “Create a thread called API review and have it review our error handling.” Omit the task to create an idle thread. With a task, the new thread starts an independent run and gets the task as an attributed message from the parent, not as a user message. The tool returns the new thread ID and whether it started. The thread appears in the project sidebar and can be opened or stopped like any other thread.
 
-The agent is instructed to spawn only when explicitly asked or approved in the current user turn. The daemon rejects spawn calls during delegated runs and allows up to three new threads per user turn. A task requires a free slot under the daemon's four-run limit; if all slots are occupied, no thread is created for that task. Each started thread has its own run budget and does not stop when the parent finishes or is stopped. Threads share the project directory, so avoid overlapping edits.
+The agent is instructed to spawn only when explicitly asked or approved in the current user turn. The daemon rejects spawn calls during delegated runs and allows up to three new threads per user turn. A task requires a free slot under the daemon's four-run limit; if all slots are occupied, no thread is created for that task. Each started thread has its own run budget and does not stop when the parent finishes or is stopped. Started child threads get a separate Git worktree when one can be created. The tool reports its path or tells you when the child shares the project directory.
 
 The public views are `app_projects`, `app_threads`, `app_messages`, `app_usage`, `app_inbox`, and `app_schema`. For example:
 
@@ -98,37 +106,29 @@ Queued messages appear in the recipient's conversation with the role `thread`, a
 
 ## Models and cost
 
-`ModelProvider` is independent of the agent loop. Four API formats are supported: OpenAI-compatible Chat Completions (`api="openai"`), Responses (`api="responses"`), Anthropic Messages (`api="anthropic"`), and Gemini Interactions (`api="gemini"`). Models must support function calling to use software tools. Another API format requires another adapter; the loop and client stay the same.
+`ModelProvider` is independent of the agent loop. Four API formats are supported: OpenAI-compatible Chat Completions, Responses, Anthropic Messages, and Gemini Interactions. Models must support function calling to use software tools.
 
-Model discovery is automatic for OpenAI, Anthropic, Google, DeepSeek, Moonshot/Kimi, Z.ai/GLM, Mistral, and Meta. Enter a provider's API key under **Settings** in the window. The key is sent to the daemon over the encrypted device connection and saved in `app.sqlite`, outside the public `app_` views the agent can query; clients only learn whether a key is set. Alternatively, set the provider's variable in the daemon's environment: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `MOONSHOT_API_KEY`, `ZAI_API_KEY`, `MISTRAL_API_KEY`, or `META_API_KEY`. A saved key takes precedence. Clients are offered only models whose provider has a key (models with an empty `key_env` are always offered). Saving a key starts discovery for that provider right away. Any paired client can change keys, and the agent's process tool runs as the daemon's user, so treat the data directory and every paired device as holding your keys. The daemon discovers models at startup and refreshes hourly. New models appear in connected clients without config edits, rebuilding, or restarting. Grok is excluded.
+The providers are fixed in `PROVIDERS` in `model.rs`: OpenAI, Anthropic, Google, DeepSeek, Moonshot/Kimi, Z.ai/GLM, Mistral, and Meta. Enter a provider's API key under **Settings** in the window. The key is sent to the daemon over the paired TLS connection and saved in `app.sqlite`, outside the public `app_` views the agent can query; clients only learn whether a key is set. Alternatively, set the provider's variable in the daemon's environment: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `MOONSHOT_API_KEY`, `ZAI_API_KEY`, `MISTRAL_API_KEY`, or `META_API_KEY`. A saved key takes precedence. Any paired client can change keys, and the agent's process tool runs as the daemon's user, so treat the data directory and every paired device as holding your keys.
 
-Discovery uses provider model-list APIs and [Models.dev](https://models.dev) capability/pricing metadata. If a provider cannot list models, its public metadata supplies the list. Known non-tool, non-text, and specialized media models are filtered out. Providers that omit capabilities can still return unverified candidates; appearing in the list does not prove inference access or API compatibility. Discovery makes no inference requests. Only provider requests receive API keys; the public metadata request contains no credentials, projects, or conversation data.
+Models come only from discovery. The daemon lists each keyed provider's models at startup, hourly, and right after a key is saved, and caches the list in `app.sqlite` so it is available before the network answers. A provider whose refresh fails keeps its cached models. Clients are offered only models whose provider has a key. Names are `provider/model-id`, for example `openai/gpt-6.2-sol`. Discovery uses provider model-list APIs and [Models.dev](https://models.dev) capability and pricing metadata; if a provider cannot list models, its public metadata supplies the list. Known non-tool, non-text, and media models are filtered out, and Grok is excluded. Appearing in the list does not prove inference access. Only provider requests receive API keys; the public metadata request carries no credentials or conversation data.
 
-The model catalogue is cached in `app.sqlite` and loaded before network discovery. Refresh failures retain cached models. Twenty bundled profiles provide initial defaults; [`config.example.toml`](config.example.toml) contains their IDs, endpoints, estimated rates, and sources. Explicit profiles take priority and can customize provider options and pricing. Bundled providers missing from an existing config are added in memory at startup; config files are not rewritten. Discovered names use `provider/model-id`, for example `openai/gpt-6.2-sol` unless a configured alias such as `sol` already refers to it. Provider access and a compatible API are still required. Custom OpenRouter and local servers can be configured with the compatible adapters, any model ID, and an empty `key_env` for unauthenticated local servers.
+Choose a model when creating a thread, or use the **Model** selector above an existing conversation. Changes are allowed only while the thread is idle. History, memory, and accumulated costs are preserved. The CLI equivalent is `agent model client.toml THREAD_ID MODEL`.
 
-Meta's bundled profiles are `muse` (Muse Wonder 1.0), `muse-spark` (Muse Spark 1.3), and `muse-ember` (Muse Ember 1.1), using the [Meta Responses API](https://dev.meta.ai/docs/protocols/responses) with encrypted reasoning replay. Discovery adds other tool-capable Meta API models, including older Spark and Ember versions and Spark Contributor variants. The Max thinking level sends `max` for Wonder, Ember, and standard Spark 1.3, and `xhigh` for older Spark and Contributor variants. Contributor variants use Meta's discounted training-data mode; choose one explicitly if wanted. Image generation, transcription, and segmentation models are excluded. Self-hosted Meta models, including Llama, Muse Glimmer, and Muse Spark Open, can use a compatible custom endpoint.
+The **thinking** selector sets Low, Medium, High (the default), or Max. Each API turns it into its own reasoning setting; Max becomes the strongest level the model accepts (for example `xhigh` for most Responses models and `max` for Claude). Chat Completions providers and Claude models before 4.6 get no reasoning setting. The CLI equivalent is `agent effort client.toml THREAD_ID LEVEL`. If the provider supplies a reasoning summary, the app shows it as a collapsed **Thought** and includes it as plain text when switching models. Reasoning counts against `max_output_tokens`.
 
-Choose a model when creating a thread, or use the **Model** selector above an existing conversation. Changes are allowed only while the thread is idle. History, memory, and accumulated costs are preserved. The CLI equivalent is `agent model client.toml THREAD_ID MODEL_PROFILE`. Clients receive profile names and display labels, without API keys, endpoints, or rates.
+Opaque assistant continuation data is retained and replayed only to the model that produced it. When switching models, earlier tool calls and results become text context; encrypted reasoning and provider signatures are not forwarded. No API keys are stored in conversation history.
 
-The **thinking** selector beside it sets how hard the model thinks: Low, Medium, High (the default) or Max (`agent effort client.toml THREAD_ID LEVEL`). The levels name no provider; each model profile turns the chat's level into its provider's own reasoning setting when called, so a chat keeps its level when it moves to another provider's model. Claude models get adaptive thinking with `output_config.effort` (Max is `max`); OpenAI Responses models get `reasoning.effort` (Max is `xhigh`); Gemini gets `thinking_level` (Max is `high`). Where the provider offers one, a readable summary of the reasoning is requested (Claude's summarized thinking, OpenAI's reasoning summary) or read (`reasoning_content` from DeepSeek and similar servers), saved with the reply, and shown as a collapsed **Thought**. The provider's reasoning itself is replayed only to the model that produced it; after a move to another model, the summary goes along as plain-text notes. Models with no reasoning setting (chat-completion servers, `api = "openai"`, and Claude models older than 4.6) get the harness's own thinking instead: Medium writes a plan before acting, High also reviews and corrects it, and Max also thinks again after every round of tool results, each pass an extra model call. A profile's `thinking` table, for example `thinking = { low = "low", medium = "medium", high = "high", max = "high" }`, gives a model its provider's names for the levels (sent as `reasoning_effort` on chat-completion servers); a level the table leaves out falls back to the harness's thinking. Reasoning counts against `max_output_tokens`, which the example config sets to 32,000.
+Rates use **integer micro-USD per million tokens**: `2_000_000` means $2 per million. They come from Models.dev, including higher long-context rates where listed. Each completed model call records token categories, the pricing snapshot, and an integer nano-USD cost. When prices are unknown, calls still record tokens and an `unpriced_calls` count, and the UI shows the known subtotal **+ unknown**. Totals are estimates, not a reconciliation of provider invoices.
 
-When a provider refuses a call for lack of credits (Anthropic's low credit balance, OpenAI's `insufficient_quota`, a 402, and similar), the run moves the chat to the next model in the fallback order (set it under **Settings → Fallback order**; the config's `fallback` list is the starting order) that comes from another provider with a key, wrapping around to the top of the list, and retries the call there. The chat keeps its thinking level and history, the transcript notes the switch, and the chat stays on the new model afterwards. Rate limits are not treated as running out of credits. If no listed model qualifies, the run stops with the provider's error.
+Each step resends the model-facing history. At the start of a turn, the agent can checkpoint older history based on the bytes it can reclaim and the model's estimated context use. Before each model call it can also compact completed tool exchanges and shorten unusually large tool results in the request. It keeps user and attributed inbox messages verbatim. The full transcript retains every tool result.
 
-`options` supplies other provider-specific request fields; the thread's thinking level overrides any thinking setting in them. Opaque assistant continuation data is retained and replayed only to its originating model profile. When switching models, earlier tool calls and results become text context; encrypted reasoning and provider signatures are not forwarded to the new model. No API keys are stored in conversation history.
+Between checkpoints, requests extend the previous prefix so providers that cache automatically can reuse it. Claude caches only what a request marks, so each Claude request marks the system prompt and the end of the conversation. OpenAI requests carry the chat's own `prompt_cache_key`. A checkpoint, a model switch, or a new thinking level reduces cache reuse.
 
-Rates use **integer micro-USD per million tokens**: `2_000_000` means $2 per million. Each completed model call records token categories, the applicable pricing snapshot, and an integer nano-USD cost. Output totals include billable reasoning tokens exactly once. Optional `long_context` rates apply above a configured input threshold. Discovery fills missing prices and output limits from metadata, including prices for the Kimi presets. When prices remain unavailable, calls still record tokens and an `unpriced_calls` count, and the UI shows the known subtotal **+ unknown**.
-
-Each step resends the model-facing history. At the start of a turn, if at least 256 KiB of additional older history can be dropped, the agent replaces it with a bounded checkpoint of selected excerpts: earlier decisions and status, edits, command results, and possible open issues. All user and attributed inbox messages are kept verbatim, as are the three newest user turns (including the current turn). The full saved transcript is unchanged. This is a size heuristic, not a guarantee that a very large recent turn or user history fits a provider's context window.
-
-Between checkpoints, requests generally extend the previous prefix so providers that cache automatically can reuse it. Cached input often costs much less than regular input. Claude caches only what a request marks, so each Claude request marks the system prompt and the end of the conversation; the cache lasts five minutes after its last use. A profile's `cache_key_field`, set to `prompt_cache_key` for the OpenAI profiles, sends the chat's own cache key so its requests can reach a server that already holds its cache. A checkpoint rewrites the older prefix; switching models, including a fallback, or changing a chat's thinking level also reduces cache reuse.
-
-The supplied rates were checked on December 7, 2026 (Meta on December 9); update them for your model, account, speed tier, cache duration, and region. DeepSeek presets use peak rates. Totals are estimates, not a reconciliation of provider invoices. Failed or unparseable responses may have incurred charges that cannot be recovered from the response.
-
-`run_budget_nanousd` is a spending threshold checked between model calls; it can overshoot by one call and covers only priced calls. `max_steps` (100 for new daemons) and `max_output_tokens` also bound each run, including calls with unknown prices. To change the step limit on an existing daemon, edit `max_steps` in its `config.toml` and restart it. There are no automatic retries of billable model requests. A provider call times out after 10 minutes; Stop takes effect after an in-flight call returns and its usage is recorded.
+`run_budget_nanousd` is a spending threshold checked between model calls; it can overshoot by one call and covers only priced calls. `max_steps` and `max_output_tokens` also bound each run. A call that hits a rate limit or server error is tried up to three times, waiting for the provider's `Retry-After` when given; running out of credits is not retried. You can stop the run while it waits. An in-flight provider call can take up to 10 minutes and Stop takes effect once it returns.
 
 ## Browser: the same GPUI workbench
 
-The daemon serves both the workbench at `/` and encrypted WebSocket RPC at `/rpc` on its configured `listen` address (default `127.0.0.1:7443`). **Trunk is a build tool only; you don't need to run `trunk serve`.** Build the browser bundle from the checkout:
+The daemon serves the workbench at `/` and WebSocket RPC at `/rpc` over HTTPS on every `listen` address. **Trunk is a build tool only; you don't need to run `trunk serve`.** Build the browser bundle from the checkout:
 
 ```text
 cargo install --locked trunk
@@ -136,110 +136,31 @@ rustup toolchain install nightly-2026-12-08 --profile minimal --target wasm32-un
 rustup run nightly-2026-12-08 trunk build --release
 ```
 
-The GPUI web dependency requires nightly; native builds still use Rust 1.100. Browser builds default to release mode in `Trunk.toml`. The native build precompresses the WASM download and serves it with standard HTTP gzip, which the browser decodes directly. Build the browser first, then rebuild `agent`: the HTML, JavaScript, WASM, icons, manifest, and service worker are embedded into that executable. No browser folder is needed at runtime. `start.ps1` performs both builds in order on every run. An explicit `web_dist` setting remains available for development; without it, the daemon serves only its embedded bundle.
+The GPUI web dependency requires nightly; native builds still use Rust 1.100. Browser builds default to release mode in `Trunk.toml`. The native build precompresses the WASM download and serves it with standard HTTP gzip. Build the browser first, then rebuild `agent`: the HTML, JavaScript, WASM, icons, manifest, and service worker are embedded into that executable. `start.ps1` performs both builds in order on every run. For development, `web_dist = "dir"` in the config serves the bundle from that directory instead.
 
-The web app prefers WebGPU when the browser can provide an adapter and otherwise starts with WebGL2. Plain HTTP on a VPN address normally uses WebGL2 because browsers require a secure context for WebGPU.
+The web app prefers WebGPU when the browser can provide an adapter and otherwise starts with WebGL2. On phone-sized views, the hamburger button opens the chats as an overlay. The web layout follows the visible viewport, so the composer moves above the software keyboard and device safe areas. The app includes a standalone manifest, home-screen icons, and a service worker that caches only the app shell and public assets, never RPCs, chats, or keys. Use Safari's **Share → Add to Home Screen** to install it.
 
-On phone-sized browser views, the hamburger button opens the chats as an overlay. Selecting a chat or tapping outside closes it. The native desktop layout keeps its sidebar. The web layout follows the visible viewport, so the composer moves above the software keyboard and device safe areas.
+### Certificates
 
-The web app includes a standalone manifest and home-screen icons. On HTTPS or localhost it registers a service worker that caches only the app shell and public assets, never RPCs, chats, or keys. Browser PWA installation and service-worker features require a secure origin; the existing VPN HTTP link continues to work as a regular web app. See [PWA installation requirements](https://developer.mozilla.org/en-US/docs/Web/Progressive_web_apps/Guides/Making_PWAs_installable). When served securely, use Safari's **Share → Add to Home Screen** to install it.
+The certificate must cover the host in `url`, and remote devices need DNS for it. A public certificate for a name that points at private IPs works with DNS-01 validation. Restart the daemon after renewing it. Restrict access to the private key, and never send it to a client device. No client certificate is required; every request carries its paired device key instead.
 
-In another terminal, run `agent pair` (or `.\target\release\agent.exe pair` on Windows after running `start.ps1`). It reads `data/config.toml`, picks the next free name (`browser`, `browser-2`, …), and prints a QR code and link. It uses `pair_ws_url` when set, otherwise the primary listener. With the default config the link opens `http://127.0.0.1:7443/`. To choose a different directory or name, use `agent pair DATA` or `agent pair DATA NAME`. To write a native profile instead, use `agent pair --output client.toml`, which defaults to the primary listener.
+With your own CA instead, for example [mkcert](https://github.com/FiloSottile/mkcert) on a VPN IP, each device must trust that CA. On iOS: transfer only `rootCA.pem` (from `mkcert -CAROOT`, never `rootCA-key.pem`), install the profile, and turn on full trust under **Settings → General → About → Certificate Trust Settings**. See [Apple's certificate trust instructions](https://support.apple.com/en-us/102390). Trust only a CA you control: it can sign certificates for other sites, too.
 
-Open the printed link. It contains the WebSocket endpoint, device ID, and symmetric key in its fragment; no TOML file is created unless you ask for one. The app imports the profile and removes the fragment from the address bar. After authenticating the daemon, it saves the profile in this browser's local website data. On your phone, use a regular Safari tab and keep website data enabled. Later, open the same address (for example, `http://10.25.0.4:7443/`) while on the VPN: reloads and new tabs reconnect using the saved key without scanning again. Clearing website data or using another browser or origin requires pairing again. A web app added to the iPhone Home Screen keeps its own website data, separate from Safari: open it, paste the link into its **Pair this device** form, and tap **Connect**. If storage is blocked, the app reports that the connection could not be saved. **Settings → Device connection** explains where the key is kept. The code and link are secrets, not single-use invitations: keep both private. Running `agent pair` again makes a new device without replacing an old one. Revoke an unused device with `agent revoke data NAME`; the saved key will then be rejected on subsequent requests, even if Safari still has it.
+### Pair a browser
 
-### Listen on a VPN interface
+Run `agent pair` (or `.\target\release\agent.exe pair` on Windows after running `start.ps1`). It reads `data/config.toml`, picks the next free name (`browser`, `browser-2`, …), and prints a QR code and a link to the page served alongside `url`. Use `agent pair DATA` or `agent pair DATA NAME` to choose the directory or name. To write a native profile instead, use `agent pair --output client.toml`.
 
-To keep local access and also accept connections on a specific VPN interface, set `listen_extra` in `data/config.toml` and restart the daemon:
+Open the printed link. It contains the WebSocket URL, device ID, and symmetric key in its fragment. The app imports the profile and removes the fragment from the address bar. After authenticating the daemon, it saves the profile in this browser's local website data, so reloads and new tabs reconnect without scanning again. Clearing website data or using another browser or origin requires pairing again. A web app added to the iPhone Home Screen keeps its own website data, separate from Safari: open it, paste the link into its **Pair this device** form, and tap **Connect**. **Settings → Device connection** explains where the key is kept. The link is a secret, not a single-use invitation. Running `agent pair` again makes a new device without replacing an old one. Revoke a device with `agent revoke data NAME`; its saved key is then rejected.
 
-```toml
-listen = "127.0.0.1:7443"
-listen_extra = ["10.25.0.4:7443"]
-```
+## Remote clients and pairing
 
-Use an IP assigned to the daemon's machine. The VPN must be up when the daemon starts. Both listeners serve the same UI and encrypted RPC. Native clients can use `ws://10.25.0.4:7443/rpc` directly.
+TLS encrypts every connection all the way to the daemon, and the client checks the daemon's certificate against the hostname in `url`. There is no plaintext listener.
 
-For a browser on a trusted VPN such as WireGuard, you can opt into direct IP pairing without HTTPS. Add these top-level settings alongside the listeners above:
+Each pairing generates a random device ID and 256-bit key. Every request carries both inside TLS, and the daemon compares the key with its stored copy in constant time before acting, so only paired devices can make requests. Every paired device has full daemon access. Run `agent revoke data NAME` to reject that device's future requests. The local databases and model-provider traffic are not encrypted at this layer.
 
-```toml
-pair_ws_url = "ws://10.25.0.4:7443/rpc"
-allow_vpn_http = true
-```
+Each WebSocket connection carries one versioned MessagePack request and its reply, up to 8 MiB. Upgrade daemon and clients together. Runs continue when clients disconnect; clients poll once a second for status, messages, and client queries.
 
-After building the browser bundle and starting the listener, run `agent pair`. The QR link starts with `http://10.25.0.4:7443/#pair=`. On your phone or other device, **join the VPN before opening or scanning the link**. No domain name, TLS certificate, or reverse proxy is needed. If the page itself won't load, check the VPN route and whether the daemon's firewall allows TCP port 7443 from the VPN.
-
-If iPhone Safari reports “Navigation failed because the request was for an HTTP URL with HTTPS-Only enabled”, it blocked the link before contacting the daemon. Copy the complete QR link and paste it directly into Safari's address bar, including `http://` and the pairing fragment. Some iOS versions also expose **Settings → Apps → Safari → Privacy & Security → Not Secure Connection Warning**; turning it off applies to all sites. [Safari HTTP navigation workaround](https://fritz.com/en/apps/knowledge-base/FRITZ-Box-6860-5G/4375_safari-reports-https-only-user-interface-cannot-be-called-up). If direct navigation is still blocked or the setting is unavailable, use the HTTPS/WSS setup below.
-
-This opt-in requires an explicitly bound private IPv4 address; the page and WebSocket must use the same IP and port. The page uses HTTP; RPCs still authenticate and encrypt with Noise. The VPN must carry the traffic end to end to the daemon's machine: outside the VPN, an impostor serving the same IP could obtain the QR key from the page. For other remote access, use HTTPS/WSS.
-
-### Serve HTTPS directly on a VPN IP
-
-Agent can serve HTTPS and secure WebSockets from the same listener, without a reverse proxy. Keep the main `listen` address for the local desktop. For example, with VPN IP `10.25.0.4`, use [mkcert](https://github.com/FiloSottile/mkcert) once to create a certificate with that exact IP in its Subject Alternative Names (SANs). From the checkout, with an existing `data` directory:
-
-```powershell
-mkcert -install
-mkcert -cert-file .\data\agent-cert.pem -key-file .\data\agent-key.pem 10.25.0.4
-```
-
-Set or replace `pair_ws_url` among the **top-level** settings of `data/config.toml`, before any table headers:
-
-```toml
-pair_ws_url = "wss://10.25.0.4:8443/rpc"
-```
-
-Add this table (for example, at the end of the config):
-
-```toml
-[https]
-listen = "10.25.0.4:8443"
-cert = "agent-cert.pem"
-key = "agent-key.pem"
-```
-
-The files are PEM, relative to the data directory. With an existing CA, provide the server's leaf certificate followed by any intermediates in `cert`, and its matching, unencrypted private key in `key`. No client TLS certificate is required; Agent still authenticates all RPCs with Noise. Rebuild and restart Agent to enable the listener; restart after renewing certificates. The VPN interface must be up, and the firewall must permit TCP 8443 on it. `allow_vpn_http` is not needed for HTTPS; remove the old plaintext VPN listener from `listen_extra` if you no longer use it. Restrict access to the server private key, and never send it to a client device.
-
-#### HTTPS only with a public certificate
-
-A certificate can cover both the LAN and VPN hostnames. For names pointing to private IPs, use DNS-01 validation with your certificate authority, then provide its PEM chain and matching private key. For example:
-
-```toml
-https_only = true
-allow_vpn_http = false
-pair_ws_url = "wss://pc.vpn.example.net:8443/rpc"
-
-[https]
-listen = "127.0.0.1:8443"
-listen_extra = ["10.25.0.4:8443", "192.168.1.6:8443"]
-cert = "https/fullchain.pem"
-key = "https/privkey.pem"
-```
-
-`https_only` disables every plaintext listener, including `listen` and `listen_extra`. The desktop connects to the primary HTTPS listener and verifies its certificate against the hostname in `pair_ws_url`, so that hostname must be covered by the certificate. Extra HTTPS listeners use the same certificate. Remote devices need working DNS for the chosen hostname. Restart after certificate renewal; manual DNS validation also requires fresh TXT records when renewing.
-
-#### Trust the CA on iOS and add the PWA
-
-1. Run `mkcert -CAROOT` on the computer that issued the certificate. Transfer only `rootCA.pem` to the iPhone using a trusted method such as AirDrop or Files, with a `.crt` extension if needed. **Do not transfer `rootCA-key.pem` or `agent-key.pem`.** Trust only a CA you control: it can sign certificates for other sites, too.
-2. Open the CA certificate on the iPhone. In **Settings → Profile Downloaded** (or **General → VPN & Device Management**), install the profile. Then go to **Settings → General → About → Certificate Trust Settings** and turn on full trust for that root. See [Apple's certificate trust instructions](https://support.apple.com/en-us/102390).
-3. Join the VPN and open `https://10.25.0.4:8443/` in Safari. It must load without a certificate error. Use **Share → Add to Home Screen**. The Home Screen app uses the same iOS trust settings; it does not need a separate certificate or profile.
-4. Run `agent pair` on the server (on Windows, `.\target\release\agent.exe pair`). Open Agent from its Home Screen icon and paste the complete new HTTPS pairing link into **Pair this device**. The Home Screen app keeps its pairing separately from Safari, and a pairing saved under the old HTTP origin does not carry over.
-
-### Pair a remote browser through an HTTPS reverse proxy
-
-Use a hostname the phone can reach. Put a **trusted HTTPS** endpoint in front of the daemon, with WebSocket forwarding enabled. Point it at `http://127.0.0.1:7443` for both the page/assets and `/rpc`; it does not need to host any static files or be reachable outside the VPN. Save its WebSocket URL once at the top of `data/config.toml`:
-
-```toml
-pair_ws_url = "wss://agent.example.net/rpc"
-```
-
-Then run `agent pair` and scan the QR code. The CLI rereads the setting on each invocation; changing it doesn't require a daemon restart. The QR opens `https://agent.example.net/`. For a one-off override use `agent pair DATA NAME WS_URL`, and if the page is at a different address, append `--qr WEB_URL`. Without the explicit VPN opt-in above, plain HTTP/WS is allowed for browser pairing only on loopback. HTTPS/WSS trust protects the web app download separately from symmetric device pairing, which does not use client certificates. A relay cannot decrypt the Noise payload, but a server that can replace the app's code must be trusted. The layout is still the desktop workbench, not a phone-specific UI.
-
-## Remote clients and encryption
-
-Each pairing generates a fresh random 256-bit symmetric key. The CLI, desktop, and web clients all authenticate the daemon and encrypt their RPCs using Noise `NNpsk0` (X25519, ChaCha20-Poly1305, BLAKE2s), with fresh ephemeral keys per connection. The daemon decrypts the RPC to run it. The protocol does not hide the lookup ID, traffic size, or timing, and does not encrypt local databases or model-provider traffic at this layer. All paired devices have full daemon access. Run `agent revoke data NAME` to reject that device's future requests.
-
-The underlying four-byte length and versioned MessagePack `Packet` are carried unchanged inside authenticated records, with an 8 MiB limit and one RPC per WebSocket connection. There is no plaintext RPC or legacy TLS fallback. Upgrade daemon and clients together. If upgrading from certificate pairing, **re-pair each client** and replace its old profile; keep the existing `data/` and config. Old certificate files and device rows are no longer used. Runs continue when clients disconnect; clients poll once a second for status, messages, and client queries.
-
-The daemon allows up to four concurrent runs, including multiple threads in the same project. Each thread can run only once at a time. Threads in the same project share a working directory, so coordinate edits to avoid interfering with each other. The process tool runs programs as the daemon's OS user. File-path checks and memory SQL restrictions do **not** constitute an OS sandbox.
+The daemon allows up to four concurrent runs, including multiple threads in the same project. Each thread can run only once at a time. Threads use the project folder unless a spawned thread has its own worktree. The process tool runs programs as the daemon's OS user. File-path checks and memory SQL restrictions do **not** constitute an OS sandbox.
 
 ## Querying clients
 
@@ -250,25 +171,20 @@ The agent has two tools for interacting with connected clients:
 
 Questions show their originating thread. The harness supplies that identity. Choosing a suggested answer submits it; a written answer is submitted with Answer; Dismiss reports a tool error. State replies are client data, while explicit answers are user input. The model receives the result through its normal tool-call history.
 
-The daemon queues a typed `ClientRequest` for a client and waits for its reply through the `Client` interface. Native and browser clients poll over their authenticated WebSocket and dispatch that request to the workbench. There is no listener on the phone or desktop. Replies are correlated with the query and authenticated device; another device cannot answer the query.
+The daemon queues a typed `ClientRequest` for a client and waits for its reply through the `Clients` interface, which `ConnectedClients` implements. Native and browser clients poll over their authenticated WebSocket and dispatch that request to the workbench. There is no listener on the phone or desktop. Replies are correlated with the query and authenticated device; another device cannot answer the query.
 
 State queries time out after 10 seconds; user questions after 10 minutes. Stop cancels outstanding queries. Clients remain responsive while a question is pending, and closing or suspending one expires its presence after 10 seconds without polling. Queries and presence are transient. At most 16 queries may be pending per client.
-
-## iOS
-
-There is no native iOS build. `ios/` contains the earlier Slint scaffolding. For Safari use the browser build above; the phone layout and iOS-specific behavior are not yet validated.
 
 ## Read the code
 
 Start with `protocol.rs`, then follow one request through:
 
-1. `client.rs`: the `Agent`, `Client`, and `Clients` interfaces and background client loop.
-2. `wire.rs` and `wire/native.rs`: Noise session and frame encoding over WebSockets.
-3. `server.rs`: pairing, request handling, and background runs.
-   `connected_clients.rs` implements client discovery and queued reverse queries.
+1. `client.rs`: the `Agent` and `Clients` interfaces and the background client loop.
+2. `wire.rs` and `wire/native.rs`: the profile, the request and reply encoding, and the WebSocket client.
+3. `server.rs`: request handling and background runs. `server/setup.rs` holds the config, first-run setup, and pairing; `connected_clients.rs` implements client discovery and queued reverse queries.
 4. `agent.rs`: the entire model/tool loop.
-5. `model.rs`, `tools.rs`, and `store.rs`: the three concrete boundaries. `catalog.rs` discovers models and merges cached metadata with configured profiles.
-6. `ui.rs` and `ui/web.rs`: the shared GPUI workbench and the browser event loop.
+5. `model.rs`, `tools.rs`, and `store.rs`: the three concrete boundaries, behind the `ModelProvider` (with one `ApiFormat` per API), `MemoryStore`, and `AppState` interfaces. `catalog.rs` discovers models, and `store/sql.rs` holds the agent's own SQL tools.
+6. `ui.rs`: the shared GPUI workbench's state. Its rendering is split by screen area into `ui/chrome.rs`, `ui/transcript.rs`, `ui/composer.rs`, and `ui/settings.rs`; `ui/web.rs` is the browser event loop.
 
 The implementation is kept in a single crate, with unit tests at the end of their modules. Integration tests cover a full remote run, bidirectional client queries, and native Responses/Gemini tool continuations and usage accounting. No generated source is checked in. Most dependency volume comes from GPUI and gpui-component; dependencies themselves are outside the one-hour reading target.
 
@@ -280,9 +196,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo +nightly-2026-12-08 check --locked --target wasm32-unknown-unknown --no-default-features --features web --bin agent-web
 ```
 
-Tests use fake model responses and real local WebSocket connections. They do not call paid APIs. CI defines Windows, macOS, and Linux checks; running that CI still requires hosting this folder as a repository.
+Tests use fake model responses and real local TLS WebSocket connections with a test certificate. They do not call paid APIs. CI defines Windows, macOS, and Linux checks; running that CI still requires hosting this folder as a repository.
 
-To try the window without a daemon, keys, or model calls, run it against an in-process fake agent. Pass `running` to show a run in progress or `question` to show a question from the agent:
+To try the window without a daemon, keys, or model calls, run it against an in-process fake agent. Pass `running` to show a run in progress, `question` to show a question, or `approval` to show a command awaiting approval.
 
 ```text
 cargo run --locked --example ui_preview

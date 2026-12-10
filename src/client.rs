@@ -1,119 +1,26 @@
 use crate::protocol::*;
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
-        Arc,
-    },
-    time::{Duration, Instant},
+    sync::mpsc::{self, Receiver, Sender},
+    time::Duration,
 };
 
+/// The daemon as a client sees it: one request, one response.
 pub trait Agent: Send {
     fn call(&mut self, request: &Request) -> Result<Response>;
 }
 
-pub trait Client: Send + Sync {
-    fn query(&self, request: &ClientRequest, cancelled: &AtomicBool) -> Result<ClientResponse>;
-    /// Role this client presents when polling. Defaults to `Full` for existing clients;
-    /// the daemon's paired-device record is authoritative, so a client cannot escalate by
-    /// returning `Full` here (the server assigns the stored role to `ClientInfo`).
-    fn role(&self) -> DeviceRole {
-        DeviceRole::Full
-    }
-    fn capabilities(&self) -> Vec<String> {
-        vec!["state".into(), "ask".into()]
-    }
-}
-
+/// The clients connected to the daemon, as the agent sees them: it can list them and ask them things.
 pub trait Clients: Send + Sync {
-    fn list(&self) -> Result<Vec<ClientInfo>>;
-    fn get(&self, id: &str) -> Result<Arc<dyn Client>>;
-}
-
-pub fn wait_for_reply(
-    reply: Receiver<ClientResponse>,
-    cancelled: &AtomicBool,
-    timeout: Duration,
-    online: impl Fn() -> bool,
-) -> Result<ClientResponse> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            bail!("Client query cancelled");
-        }
-        if !online() {
-            bail!("Client disconnected");
-        }
-        if Instant::now() >= deadline {
-            bail!("Client query timed out");
-        }
-        match reply.recv_timeout(Duration::from_millis(100)) {
-            Ok(ClientResponse::Error(error)) => bail!(error),
-            Ok(response) => return Ok(response),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct ClientPoller {
-    running: HashMap<u64, Arc<AtomicBool>>,
-    completed: Option<(Sender<ClientReply>, Receiver<ClientReply>)>,
-    replies: Vec<ClientReply>,
-}
-
-impl ClientPoller {
-    pub fn poll(&mut self, agent: &mut dyn Agent, client: &Arc<dyn Client>) -> Result<()> {
-        let (sender, receiver) = self.completed.get_or_insert_with(mpsc::channel);
-        self.replies.extend(receiver.try_iter());
-        let response = agent.call(&Request::PollClient {
-            platform: std::env::consts::OS.into(),
-            capabilities: client.capabilities(),
-            replies: self.replies.clone(),
-        })?;
-        let queries = match response {
-            Response::ClientQueries(queries) => queries,
-            Response::Error(error) => bail!(error),
-            _ => bail!("Expected client queries"),
-        };
-        self.replies.clear();
-        if queries.len() > 16 {
-            bail!("Too many client queries");
-        }
-        self.running.retain(|id, cancelled| {
-            let active = queries.iter().any(|query| query.id == *id);
-            if !active {
-                cancelled.store(true, Ordering::Relaxed);
-            }
-            active
-        });
-        for query in queries {
-            if self.running.contains_key(&query.id) {
-                continue;
-            }
-            let cancelled = Arc::new(AtomicBool::new(false));
-            self.running.insert(query.id, cancelled.clone());
-            let (client, sender) = (client.clone(), sender.clone());
-            std::thread::spawn(move || {
-                let response = client
-                    .query(&query.request, &cancelled)
-                    .unwrap_or_else(|error| ClientResponse::Error(format!("{error:#}")));
-                let _ = sender.send(ClientReply { id: query.id, response });
-            });
-        }
-        Ok(())
-    }
-}
-
-impl Drop for ClientPoller {
-    fn drop(&mut self) {
-        for cancelled in self.running.values() {
-            cancelled.store(true, Ordering::Relaxed);
-        }
-    }
+    fn list(&self) -> Vec<ClientInfo>;
+    /// Sends a query to a client and waits for its answer, a timeout, or cancellation.
+    fn query(
+        &self,
+        client: &str,
+        request: ClientRequest,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<ClientResponse>;
 }
 
 pub enum Action {
@@ -140,75 +47,146 @@ pub enum Event {
     Error(String),
 }
 
+pub enum Incoming {
+    Event(Event),
+    Query { id: u64, request: ClientRequest, reply: Sender<ClientResponse> },
+    Forget(u64),
+}
+
+#[derive(Default)]
+pub(crate) struct ClientPoller {
+    pending: HashMap<u64, Receiver<ClientResponse>>,
+    replies: Vec<ClientReply>,
+}
+
+impl ClientPoller {
+    pub(crate) fn request(&mut self, platform: &str, capabilities: &[String]) -> Request {
+        self.replies.extend(
+            self.pending.iter().filter_map(|(&id, reply)| {
+                reply.try_recv().ok().map(|response| ClientReply { id, response })
+            }),
+        );
+        Request::PollClient {
+            platform: platform.into(),
+            capabilities: capabilities.to_vec(),
+            replies: self.replies.clone(),
+        }
+    }
+
+    pub(crate) fn received(&mut self, queries: Vec<ClientQuery>, notify: &impl Fn(Incoming)) {
+        // Keep completed replies until a poll succeeds, so reconnecting does not reopen questions.
+        self.replies.clear();
+        self.pending.retain(|id, _| {
+            let active = queries.iter().any(|query| query.id == *id);
+            if !active {
+                notify(Incoming::Forget(*id));
+            }
+            active
+        });
+        for ClientQuery { id, request } in queries {
+            self.pending.entry(id).or_insert_with(|| {
+                let (reply, receiver) = mpsc::channel();
+                notify(Incoming::Query { id, request, reply });
+                receiver
+            });
+        }
+    }
+}
+
 pub fn spawn(
     connect: impl Fn(&str) -> Result<Box<dyn Agent>> + Send + 'static,
-    client: Arc<dyn Client>,
-    notify: impl Fn(Event) + Send + 'static,
+    capabilities: Vec<String>,
+    notify: impl Fn(Incoming) + Send + 'static,
 ) -> Sender<Action> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut agent: Option<Box<dyn Agent>> = None;
+        let mut session = None;
         let mut selected = None;
-        let mut poller = ClientPoller::default();
+        let event = |event| notify(Incoming::Event(event));
+        let platform = std::env::consts::OS;
         loop {
-            let (requests, direct) = match receiver.recv_timeout(Duration::from_secs(1)) {
+            let direct = match receiver.recv_timeout(Duration::from_secs(1)) {
                 Ok(Action::Connect(profile)) => {
-                    match connect(&profile) {
-                        Ok(mut candidate) => match candidate.call(&Request::List) {
-                            Ok(Response::Overview(overview)) => {
-                                poller = ClientPoller::default();
-                                if let Err(error) = poller.poll(candidate.as_mut(), &client) {
-                                    notify(Event::Error(format!("{error:#}")));
-                                    continue;
-                                }
-                                agent = Some(candidate);
-                                selected = None;
-                                notify(Event::Connected);
-                                notify(Event::Reply(Response::Overview(overview)));
-                            }
-                            Ok(Response::Error(error)) => notify(Event::Error(error)),
-                            Ok(_) => notify(Event::Error("Expected project list".into())),
-                            Err(error) => notify(Event::Error(format!("{error:#}"))),
-                        },
-                        Err(error) => notify(Event::Error(format!("{error:#}"))),
+                    let result = (|| {
+                        let mut agent = connect(&profile)?;
+                        let overview = overview(agent.call(&Request::List)?)?;
+                        let mut poller = ClientPoller::default();
+                        let queries = client_queries(agent.call(&poller.request(platform, &capabilities))?)?;
+                        Ok::<_, anyhow::Error>((agent, poller, overview, queries))
+                    })();
+                    match result {
+                        Ok((agent, mut poller, overview, queries)) => {
+                            selected = None;
+                            event(Event::Connected);
+                            event(Event::Reply(Response::Overview(overview)));
+                            poller.received(queries, &notify);
+                            session = Some((agent, poller));
+                        }
+                        Err(error) => event(Event::Error(format!("{error:#}"))),
                     }
                     continue;
                 }
-                Ok(Action::Request(request @ Request::GetAttachment { .. })) => (vec![request], true),
-                Ok(Action::Request(request)) => (vec![request, Request::List], true),
+                Ok(Action::Request(request)) => Some(request),
                 Ok(Action::ClearThread) => {
                     selected = None;
                     continue;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if agent.is_none() {
-                        continue;
-                    }
-                    let mut requests = vec![Request::List];
-                    if let Some(thread) = selected {
-                        requests.push(Request::Open { thread });
-                    }
-                    (requests, false)
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) if session.is_none() => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
+            let (requests, direct) = refresh_requests(direct, selected);
             for request in requests {
-                let reply = match &mut agent {
-                    Some(agent) => agent.call(&request),
+                let reply = match &mut session {
+                    Some((agent, _)) => agent.call(&request),
                     None => Ok(Response::Error("Connect to your agent first".into())),
                 };
-                if !apply_reply(&mut selected, request, direct, reply, &notify) {
+                if !apply_reply(&mut selected, request, direct, reply, event) {
                     break;
                 }
             }
-            if let Some(agent) = &mut agent {
-                if let Err(error) = poller.poll(agent.as_mut(), &client) {
-                    notify(Event::Error(format!("{error:#}")));
+            if let Some((agent, poller)) = &mut session {
+                match agent.call(&poller.request(platform, &capabilities)).and_then(client_queries) {
+                    Ok(queries) => poller.received(queries, &notify),
+                    Err(error) => event(Event::Error(format!("{error:#}"))),
                 }
             }
         }
     });
     sender
+}
+
+pub(crate) fn overview(reply: Response) -> Result<Overview> {
+    match reply {
+        Response::Overview(overview) => Ok(overview),
+        Response::Error(error) => bail!(error),
+        _ => bail!("Expected project list"),
+    }
+}
+
+pub(crate) fn client_queries(reply: Response) -> Result<Vec<ClientQuery>> {
+    match reply {
+        Response::ClientQueries(queries) => {
+            ensure!(queries.len() <= 16, "Too many client queries");
+            Ok(queries)
+        }
+        Response::Error(error) => bail!(error),
+        _ => bail!("Expected client queries"),
+    }
+}
+
+pub(crate) fn refresh_requests(direct: Option<Request>, selected: Option<i64>) -> (Vec<Request>, bool) {
+    match direct {
+        Some(request @ Request::GetAttachment { .. }) => (vec![request], true),
+        Some(request) => (vec![request, Request::List], true),
+        None => {
+            let mut requests = vec![Request::List];
+            if let Some(thread) = selected {
+                requests.push(Request::Open { thread });
+            }
+            (requests, false)
+        }
+    }
 }
 
 /// Maps an RPC reply into UI events and keeps the selected thread in sync on every client.
@@ -271,129 +249,4 @@ pub(crate) fn apply_reply(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn completed_replies_survive_a_failed_poll_without_repeating_the_query() -> Result<()> {
-        struct Local(AtomicBool);
-        impl Client for Local {
-            fn query(&self, _: &ClientRequest, _: &AtomicBool) -> Result<ClientResponse> {
-                assert!(!self.0.swap(true, Ordering::Relaxed), "Query executed twice");
-                Ok(ClientResponse::State {
-                    platform: "test".into(),
-                    project: None,
-                    thread: None,
-                    view: "threads".into(),
-                })
-            }
-        }
-        struct Remote {
-            failed: bool,
-        }
-        impl Agent for Remote {
-            fn call(&mut self, request: &Request) -> Result<Response> {
-                let Request::PollClient { replies, .. } = request else {
-                    bail!("Expected poll");
-                };
-                if replies.is_empty() {
-                    return Ok(Response::ClientQueries(vec![ClientQuery {
-                        id: 7,
-                        request: ClientRequest::State,
-                    }]));
-                }
-                assert_eq!(replies.len(), 1);
-                assert_eq!(replies[0].id, 7);
-                if !self.failed {
-                    self.failed = true;
-                    bail!("Connection interrupted");
-                }
-                Ok(Response::ClientQueries(vec![]))
-            }
-        }
-        let local: Arc<dyn Client> = Arc::new(Local(AtomicBool::new(false)));
-        let mut remote = Remote { failed: false };
-        let mut poller = ClientPoller::default();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while poller.poll(&mut remote, &local).is_ok() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(poller.replies.len(), 1);
-        poller.poll(&mut remote, &local)?;
-        assert!(poller.replies.is_empty());
-        assert!(poller.running.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn client_uses_an_injected_agent_without_sockets() -> Result<()> {
-        #[derive(Default)]
-        struct Fake {
-            deleted: bool,
-        }
-        impl Agent for Fake {
-            fn call(&mut self, request: &Request) -> Result<Response> {
-                match request {
-                    Request::List => Ok(Response::Overview(Overview {
-                        threads: [9, 7]
-                            .into_iter()
-                            .filter(|&id| id == 9 || !self.deleted)
-                            .map(|id| Thread { id, project: 1, ..Thread::default() })
-                            .collect(),
-                        ..Overview::default()
-                    })),
-                    Request::DeleteThreadsBelow { thread: 9 } => {
-                        self.deleted = true;
-                        Ok(Response::Ok)
-                    }
-                    Request::PollClient { .. } => Ok(Response::ClientQueries(vec![])),
-                    Request::Open { thread: 7 } if !self.deleted => Ok(Response::Thread(ThreadView {
-                        thread: Thread { id: 7, project: 1, ..Thread::default() },
-                        messages: Vec::new(),
-                        usage: Usage::default(),
-                        queued: Vec::new(),
-                    })),
-                    Request::Open { .. } => Ok(Response::Error("Chat not found".into())),
-                    _ => Ok(Response::Ok),
-                }
-            }
-        }
-        struct Local;
-        impl Client for Local {
-            fn query(&self, _: &ClientRequest, _: &AtomicBool) -> Result<ClientResponse> {
-                bail!("No query expected");
-            }
-        }
-        let (send, receive) = mpsc::channel();
-        let client = spawn(
-            |_| Ok(Box::new(Fake::default())),
-            Arc::new(Local),
-            move |e| {
-                let _ = send.send(e);
-            },
-        );
-        client.send(Action::Connect("test".into()))?;
-        assert!(matches!(receive.recv_timeout(Duration::from_secs(2))?, Event::Connected));
-        assert!(matches!(receive.recv_timeout(Duration::from_secs(2))?, Event::Reply(Response::Overview(_))));
-        client.send(Action::Request(Request::Open { thread: 7 }))?;
-        assert!(
-            matches!(receive.recv_timeout(Duration::from_secs(2))?, Event::Opened(Ok(view)) if view.thread.id == 7)
-        );
-        assert!(matches!(receive.recv_timeout(Duration::from_secs(2))?, Event::Reply(Response::Overview(_))));
-        assert!(matches!(receive.recv_timeout(Duration::from_secs(2))?, Event::Reply(Response::Overview(_))));
-        assert!(
-            matches!(receive.recv_timeout(Duration::from_secs(2))?, Event::Reply(Response::Thread(view)) if view.thread.id == 7)
-        );
-        client.send(Action::Request(Request::DeleteThreadsBelow { thread: 9 }))?;
-        assert!(matches!(receive.recv_timeout(Duration::from_secs(2))?, Event::Reply(Response::Ok)));
-        // Once the refreshed list omits thread 7, later polls only list and never try to reopen it.
-        for _ in 0..3 {
-            assert!(
-                matches!(receive.recv_timeout(Duration::from_secs(2))?, Event::Reply(Response::Overview(view)) if view.threads.len() == 1)
-            );
-        }
-        client.send(Action::Request(Request::Open { thread: 8 }))?;
-        assert!(matches!(receive.recv_timeout(Duration::from_secs(2))?, Event::Opened(Err(_))));
-        Ok(())
-    }
-}
+mod tests;

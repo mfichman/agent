@@ -1,6 +1,8 @@
 # Builds one executable with the browser UI embedded, then runs its daemon and native UI.
 # Enter API keys in the window's Settings. Run it with:
 #   powershell -ExecutionPolicy Bypass -File start.ps1
+param([switch]$BuildOnly)
+
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
@@ -20,5 +22,6 @@ try {
 }
 cargo build --release --locked --bin agent
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if ($BuildOnly) { exit 0 }
 & "$PSScriptRoot\target\release\agent.exe" ui data
 exit $LASTEXITCODE

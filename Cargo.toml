@@ -8,7 +8,7 @@ default-run = "agent"
 
 [features]
 default = ["host", "ui"]
-host = ["dep:sha2", "dep:rusqlite", "dep:reqwest", "dep:ignore", "dep:regex", "dep:tempfile", "dep:command-group", "dep:qrcode", "dep:httparse", "dep:image", "dep:html5ever", "dep:markup5ever_rcdom", "dep:rustls", "dep:windows-sys"]
+host = ["dep:rusqlite", "dep:reqwest", "dep:ignore", "dep:regex", "dep:tempfile", "dep:command-group", "dep:qrcode", "dep:httparse", "dep:image", "dep:html5ever", "dep:markup5ever_rcdom", "dep:windows-sys"]
 ui = ["dep:gpui", "dep:gpui-platform", "dep:gpui-component", "dep:gpui-kit-assets", "dep:futures"]
 web = ["ui", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:gloo-timers", "dep:gpui-web", "dep:wgpu"]
 # Lets `AGENT_UI_SNAPSHOT=out.png` save the first frames to a file, for checking the UI without a screen.
@@ -23,8 +23,6 @@ toml = "0.8"
 rmp-serde = "1.3"
 base64 = "0.22"
 getrandom = "0.4"
-sha2 = { version = "0.10", optional = true }
-snow = "0.10.3"
 url = "2"
 qrcode = { version = "0.14", default-features = false, optional = true }
 httparse = { version = "1", optional = true }
@@ -46,7 +44,7 @@ futures = { version = "0.3", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rcgen = "0.13.2"

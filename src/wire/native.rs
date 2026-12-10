@@ -1,4 +1,4 @@
-use super::{complete, initiate, reply, request, Identity, MAX_MESSAGE};
+use super::{reply, request, Identity, MAX_MESSAGE};
 use crate::{
     client::Agent,
     protocol::{Request, Response},
@@ -15,18 +15,24 @@ pub struct RemoteAgent {
     identity: Identity,
     endpoint: url::Url,
     connect_address: Option<SocketAddr>,
+    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
 }
 
 impl RemoteAgent {
     pub fn new(identity: Identity) -> Result<Self> {
         let endpoint = identity.endpoint()?;
-        identity.credentials()?;
-        Ok(Self { identity, endpoint, connect_address: None })
+        Ok(Self { identity, endpoint, connect_address: None, tls: None })
     }
 
     /// Dial a local listener while validating TLS against the identity's hostname.
     pub fn connect_at(mut self, address: SocketAddr) -> Self {
         self.connect_address = Some(address);
+        self
+    }
+
+    /// Verify the server against these roots instead of the public web roots.
+    pub fn trusting(mut self, tls: std::sync::Arc<rustls::ClientConfig>) -> Self {
+        self.tls = Some(tls);
         self
     }
 }
@@ -37,7 +43,7 @@ fn limits() -> WebSocketConfig {
 
 impl Agent for RemoteAgent {
     fn call(&mut self, value: &Request) -> Result<Response> {
-        let port = self.endpoint.port().unwrap_or(if self.endpoint.scheme() == "wss" { 443 } else { 80 });
+        let port = self.endpoint.port().unwrap_or(443);
         let addresses = match self.connect_address {
             Some(address) => vec![address],
             None => (self.endpoint.host_str().context("No WebSocket host")?.trim_matches(['[', ']']), port)
@@ -59,14 +65,15 @@ impl Agent for RemoteAgent {
             socket.with_context(|| failure.map_or("No WebSocket address".into(), |e| e.to_string()))?;
         socket.set_read_timeout(Some(Duration::from_secs(15)))?;
         socket.set_write_timeout(Some(Duration::from_secs(15)))?;
-        let (mut ws, _) =
-            tungstenite::client_tls_with_config(self.endpoint.as_str(), socket, Some(limits()), None)
-                .map_err(|error| anyhow::anyhow!("WebSocket handshake: {error}"))?;
-        let (state, hello) = initiate(&self.identity)?;
-        ws.send(Message::Binary(hello.into()))?;
-        let mut state = complete(state, &binary(&mut ws)?)?;
-        ws.send(Message::Binary(request(&mut state, value)?.into()))?;
-        reply(&mut state, &binary(&mut ws)?)
+        let (mut ws, _) = tungstenite::client_tls_with_config(
+            self.endpoint.as_str(),
+            socket,
+            Some(limits()),
+            self.tls.clone().map(tungstenite::Connector::Rustls),
+        )
+        .map_err(|error| anyhow::anyhow!("WebSocket handshake: {error}"))?;
+        ws.send(Message::Binary(request(&self.identity, value)?.into()))?;
+        reply(&binary(&mut ws)?)
     }
 }
 

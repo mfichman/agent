@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
     net::TcpListener,
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{atomic::AtomicBool, Mutex},
     thread,
     time::Duration,
 };
@@ -115,40 +115,37 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
         let mut store = Store::open(dir.path())?;
         store.create_project("project", project.path().to_str().unwrap())?;
         let id = store.create_thread(1, "task", "fixture")?;
-        // The fixture scripts acting calls only, so the harness's thinking passes are skipped.
         store.set_effort(id, "low")?;
         store.start(id, "Remember a note")?;
-        let mut model = Model {
+        let rates = Rates { input: 2_000_000, cached: 100_000, written: 2_500_000, output: 10_000_000 };
+        let double = Rates { input: 4_000_000, cached: 200_000, written: 5_000_000, output: 20_000_000 };
+        let model = Model {
             name: "fixture".into(),
             label: String::new(),
-            api,
-            endpoint,
-            model: "test".into(),
-            key_env: String::new(),
-            key: None,
-            rates: Some(Rates { input: 2_000_000, cached: 100_000, written: 2_500_000, output: 10_000_000 }),
+            provider: if meta {
+                "meta"
+            } else if gemini {
+                "google"
+            } else {
+                "openai"
+            }
+            .into(),
+            model: if meta { "muse-wonder-1.0" } else { "test" }.into(),
+            rates: Some(if meta { double } else { rates }),
             long_context: None,
             max_output_tokens: None,
             context_tokens: None,
-            output_limit_key: String::new(),
-            cache_key_field: String::new(),
-            thinking: None,
-            options: Default::default(),
+            endpoint: Some(endpoint),
         };
-        if meta {
-            let config: ::agent::server::Config = toml::from_str(include_str!("../config.example.toml"))?;
-            let profile = config.models.into_iter().find(|m| m.name == "muse").unwrap();
-            model = Model { endpoint: model.endpoint, key: Some("meta-fixture-key".into()), ..profile };
-        }
         let provider = HttpModel {
             model: model.clone(),
+            key: Some(if meta { "meta-fixture-key" } else { "test-key" }.into()),
             max_output: 1000,
             effort: "low".into(),
             cache_key: String::new(),
         };
         let mut memory = SqliteMemory::open(&dir.path().join("memory.sqlite"))?;
         agent::run(
-            dir.path(),
             id,
             &model,
             &provider,
@@ -157,9 +154,8 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
                 cancelled: &AtomicBool::new(false),
                 memory: &mut memory,
                 clients: &ConnectedClients::default(),
-                fallback: &|_, _| None,
                 spawn_thread: None,
-                store: Arc::new(Mutex::new(Store::open(dir.path())?)),
+                store: &Mutex::new(Store::open(dir.path())?),
             },
         )?;
         store.finish(id, None)?;

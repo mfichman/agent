@@ -18,6 +18,10 @@ pub mod store;
 #[cfg(feature = "host")]
 pub mod tools;
 
-#[cfg(feature = "host")]
 #[cfg(feature = "ui")]
 pub mod ui;
+
+#[cfg(feature = "host")]
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
