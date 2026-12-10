@@ -144,6 +144,7 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
             max_output: 1000,
             effort: Effort::Low,
             cache_key: String::new(),
+            tools: ::agent::tools::schema::definitions().into(),
         };
         let mut memory = SqliteMemory::open(&dir.path().join("memory.sqlite"))?;
         agent::run(
@@ -168,7 +169,8 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
         let image_result = view.messages.iter().find(|m| m.call_id.as_deref() == Some("image")).unwrap();
         assert!(image_result.text.contains("pixel.png"));
         assert!(image_result.image.is_none());
-        let stored: String = store.0.query_row(
+        let db = rusqlite::Connection::open(dir.path().join("app.sqlite"))?;
+        let stored: String = db.query_row(
             "SELECT body FROM messages WHERE thread=?1 AND json_extract(body,'$.call_id')='image'",
             [id],
             |row| row.get(0),

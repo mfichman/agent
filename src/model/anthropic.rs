@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 pub(super) struct Format;
 
 impl ApiFormat for Format {
-    fn build(&self, model: &str, system: &str, messages: &[Message], max_output: u32) -> Value {
+    fn build(&self, model: &str, system: &str, messages: &[Message], tools: &[Value], max: u32) -> Value {
         let mut history: Vec<Value> = Vec::new();
         for m in messages {
             let (role, content) = if m.role == Role::Tool {
@@ -46,10 +46,10 @@ impl ApiFormat for Format {
             block["cache_control"] = cache.clone();
         }
         let system = json!([{"type":"text","text":system,"cache_control":cache}]);
-        let tools = crate::tools::definitions()
-            .into_iter()
+        let tools = tools
+            .iter()
             .map(|t| json!({"name":t["name"],"description":t["description"],"input_schema":t["parameters"]}));
-        json!({"model":model,"system":system,"messages":history,"max_tokens":max_output,"tools":tools.collect::<Vec<_>>()})
+        json!({"model":model,"system":system,"messages":history,"max_tokens":max,"tools":tools.collect::<Vec<_>>()})
     }
 
     fn parse(&self, value: &Value) -> Result<Completion> {

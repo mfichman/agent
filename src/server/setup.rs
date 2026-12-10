@@ -88,13 +88,13 @@ pub fn init(directory: &Path) -> Result<()> {
 
 pub fn local_identity(directory: &Path, address: &str) -> Result<Identity> {
     private_directory(directory)?;
-    let store = Store::open(directory)?;
+    let mut store = Store::open(directory)?;
+    let identity = Identity::generate(address)?;
     // Another UI process may pair the local desktop first; then this keeps its key.
-    Store::add_device(&store.0, "local-desktop", &Identity::generate(address)?)?;
-    let (id, key): (String, Vec<u8>) =
-        store.0.query_row("SELECT id,psk FROM paired_devices WHERE name='local-desktop'", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+    let tx = store.transaction()?;
+    Store::add_device(&tx, "local-desktop", &identity.device, &identity.key_bytes())?;
+    tx.commit()?;
+    let (id, key) = store.local_desktop()?;
     Identity::stored(address, id, &key)
 }
 
@@ -133,7 +133,7 @@ pub fn pair(directory: &Path, name: Option<&str>, output: Option<&Path>) -> Resu
     };
     private_directory(directory)?;
     let mut store = Store::open(directory)?;
-    let tx = store.0.transaction()?;
+    let tx = store.transaction()?;
     let base = if output.is_some() { "desktop" } else { "browser" };
     let mut suffix = 1;
     let name = loop {
@@ -142,7 +142,7 @@ pub fn pair(directory: &Path, name: Option<&str>, output: Option<&Path>) -> Resu
             None if suffix == 1 => base.to_owned(),
             None => format!("{base}-{suffix}"),
         };
-        if Store::add_device(&tx, &candidate, &identity)? {
+        if Store::add_device(&tx, &candidate, &identity.device, &identity.key_bytes())? {
             break candidate;
         }
         if name.is_some() {

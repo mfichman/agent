@@ -58,8 +58,8 @@ pub fn pair(dir: &Path, name: &str, tls: &Arc<ClientConfig>) -> Result<RemoteAge
 
 /// Adds a model named "fake" that speaks Chat Completions to `endpoint`.
 pub fn fake_model(dir: &Path, endpoint: &str) -> Result<()> {
-    let mut store = Store::open(dir)?;
-    store.cache_models(&[Model {
+    let store = Store::open(dir)?;
+    store.cache_model_bodies(&[serde_json::to_string(&Model {
         name: "fake".into(),
         label: "Fake".into(),
         provider: "mistral".into(),
@@ -69,7 +69,7 @@ pub fn fake_model(dir: &Path, endpoint: &str) -> Result<()> {
         max_output_tokens: None,
         context_tokens: None,
         endpoint: Some(endpoint.into()),
-    }])?;
+    })?])?;
     store.set_api_key("MISTRAL_API_KEY", "test")?;
     Ok(())
 }

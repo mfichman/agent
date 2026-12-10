@@ -6,7 +6,7 @@ use ::agent::{
     store::Store,
     wire::{Identity, RemoteAgent},
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "agent [ui [DATA]]
@@ -46,9 +46,7 @@ fn main() -> Result<()> {
         "pair" => return pair(&args[1..]),
         "revoke" => {
             let store = Store::open(Path::new(arg(1)?))?;
-            if store.0.execute("DELETE FROM paired_devices WHERE name=?1", [arg(2)?])? == 0 {
-                bail!("Device not found");
-            }
+            ensure!(store.revoke_device(arg(2)?)?, "Device not found");
             println!("Device revoked.");
             return Ok(());
         }

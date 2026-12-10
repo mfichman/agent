@@ -1,5 +1,6 @@
 use crate::protocol::*;
 use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64, Engine};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
@@ -63,7 +64,7 @@ CREATE VIEW IF NOT EXISTS app_schema AS SELECT name,sql FROM sqlite_schema
 
 /// The daemon database. Saved API keys and device keys are stored as-is: anyone who can
 /// read this file can read them. No `app_` view exposes those tables.
-pub struct Store(pub Connection);
+pub struct Store(Connection);
 
 impl Store {
     pub fn open(directory: &Path) -> Result<Self> {
@@ -75,14 +76,13 @@ impl Store {
         Ok(Self(db))
     }
 
-    /// Discovered models from the last refresh. Entries an older version saved are skipped.
-    pub fn cached_models(&self) -> Result<Vec<crate::model::Model>> {
+    /// Discovered model bodies from the last refresh.
+    pub fn cached_model_bodies(&self) -> Result<Vec<String>> {
         let mut statement = self.0.prepare("SELECT body FROM model_catalog ORDER BY name")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(rows
-            .filter_map(|row| serde_json::from_str::<crate::model::Model>(&row.ok()?).ok())
-            .filter(|m| crate::model::PROVIDERS.iter().any(|p| p.id == m.provider))
-            .collect())
+        let bodies =
+            statement.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(bodies)
+
     }
 
     pub fn api_keys(&self) -> Result<std::collections::BTreeMap<String, String>> {
@@ -106,14 +106,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn cache_models(&mut self, models: &[crate::model::Model]) -> Result<()> {
-        let tx = self.0.transaction()?;
+    pub fn cache_model_bodies(&self, bodies: &[String]) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
         tx.execute("DELETE FROM model_catalog", [])?;
-        for model in models {
-            tx.execute(
-                "INSERT INTO model_catalog(name,body) VALUES (?1,?2)",
-                params![model.name, serde_json::to_string(model)?],
-            )?;
+        for body in bodies {
+            tx.execute("INSERT INTO model_catalog(name,body) VALUES (json_extract(?1,'$.name'),?1)", [body])?;
         }
         tx.commit()?;
         Ok(())
@@ -588,17 +585,37 @@ impl Store {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .optional()?;
-        Ok(device.filter(|(_, psk)| crate::wire::key_matches(psk, key)).map(|(name, _)| name))
+        Ok(device.filter(|(_, psk)| key_matches(psk, key)).map(|(name, _)| name))
     }
 
     /// Pairs a device under this name, unless the name is taken.
-    pub(crate) fn add_device(db: &Connection, name: &str, identity: &crate::wire::Identity) -> Result<bool> {
+    pub(crate) fn add_device(db: &Connection, name: &str, device_id: &str, key: &[u8]) -> Result<bool> {
         let inserted = db.execute(
             "INSERT INTO paired_devices(name,id,psk) VALUES (?1,?2,?3) ON CONFLICT(name) DO NOTHING",
-            params![name, identity.device, identity.key_bytes()],
+            params![name, device_id, key],
         )?;
         Ok(inserted != 0)
     }
+
+    pub fn revoke_device(&self, name: &str) -> Result<bool> {
+        Ok(self.0.execute("DELETE FROM paired_devices WHERE name=?1", [name])? != 0)
+    }
+
+    pub fn local_desktop(&self) -> Result<(String, Vec<u8>)> {
+        Ok(self.0.query_row("SELECT id,psk FROM paired_devices WHERE name='local-desktop'", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?)
+    }
+
+    pub fn transaction(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(self.0.transaction()?)
+    }
+}
+
+/// Whether `given` is the base64 form of `key`, taking the same time wherever they differ.
+pub(crate) fn key_matches(key: &[u8], given: &str) -> bool {
+    let key = BASE64.encode(key);
+    key.len() == given.len() && key.bytes().zip(given.bytes()).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
 }
 
 /// The thread's project, or an error if there is no such thread.

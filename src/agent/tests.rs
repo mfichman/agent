@@ -105,7 +105,7 @@ fn run_edits_files_organizes_memory_and_accounts_for_each_model_call() -> Result
         memory.sql(&["SELECT body FROM facts".into()], SQL_DEFAULT_BYTES)?[0]["rows"],
         json!([["use Rust"]])
     );
-    assert!(store.0.prepare("SELECT * FROM facts").is_err());
+    assert!(store.query("SELECT * FROM facts", SQL_DEFAULT_BYTES).is_err());
     let next = store.create_thread(1, "another task", "fake")?;
     assert!(store.messages(next)?.is_empty());
     Ok(())

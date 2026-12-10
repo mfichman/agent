@@ -23,6 +23,7 @@ fn provider(api: Api) -> HttpModel {
         max_output: 100,
         effort: Effort::default(),
         cache_key: "thread-1".into(),
+        tools: crate::tools::schema::definitions().into(),
     }
 }
 

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 pub(super) struct Format;
 
 impl ApiFormat for Format {
-    fn build(&self, model: &str, system: &str, messages: &[Message], max_output: u32) -> Value {
+    fn build(&self, model: &str, system: &str, messages: &[Message], tools: &[Value], max: u32) -> Value {
         let mut history = vec![json!({"role":"system","content":system})];
         // Tool messages are text-only. Add images as a separate input after *all* tool replies,
         // so parallel tool calls keep their required order.
@@ -40,8 +40,8 @@ impl ApiFormat for Format {
         if !images.is_empty() {
             history.push(json!({"role":"user","content":images}));
         }
-        let tools = crate::tools::definitions().into_iter().map(|t| json!({"type":"function","function":t}));
-        json!({"model":model,"messages":history,"max_tokens":max_output,"tools":tools.collect::<Vec<_>>()})
+        let tools = tools.iter().map(|t| json!({"type":"function","function":t}));
+        json!({"model":model,"messages":history,"max_tokens":max,"tools":tools.collect::<Vec<_>>()})
     }
 
     fn parse(&self, value: &Value) -> Result<Completion> {

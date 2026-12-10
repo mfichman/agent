@@ -98,13 +98,6 @@ impl Identity {
     }
 }
 
-/// Whether `given` is the base64 form of `key`, taking the same time wherever they differ.
-#[cfg(feature = "host")]
-pub(crate) fn key_matches(key: &[u8], given: &str) -> bool {
-    let key = BASE64.encode(key);
-    key.len() == given.len() && key.bytes().zip(given.bytes()).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
-}
-
 pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     let bytes = rmp_serde::to_vec_named(value)?;
     ensure!(bytes.len() <= MAX_MESSAGE, "Message exceeds 8 MiB");

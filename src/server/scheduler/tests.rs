@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::worktree_project_root;
 
 #[test]
 fn worktrees_keep_the_project_subdirectory_and_survive_reused_thread_ids() -> Result<()> {

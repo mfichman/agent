@@ -13,15 +13,3 @@ fn pairing_link_round_trips_and_requires_secure_urls() -> Result<()> {
     assert!(Identity::generate("ws://agent.example/rpc").is_err());
     Ok(())
 }
-
-#[test]
-fn only_the_exact_key_matches() -> Result<()> {
-    let identity = Identity::generate("wss://agent.example/rpc")?;
-    let key = identity.key_bytes();
-    assert!(key_matches(&key, &identity.key));
-    let other = Identity::generate("wss://agent.example/rpc")?;
-    assert!(!key_matches(&key, &other.key));
-    assert!(!key_matches(&key, &identity.key[1..]));
-    assert!(!key_matches(&key, ""));
-    Ok(())
-}

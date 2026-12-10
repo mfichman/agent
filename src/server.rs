@@ -23,7 +23,6 @@ use std::{
 
 mod scheduler;
 mod setup;
-pub(crate) use scheduler::worktree_project_root;
 mod transport;
 mod web;
 
@@ -95,7 +94,9 @@ impl Server {
                 Some("Daemon restarted during this run. Check the workspace before continuing."),
             )?;
         }
-        let settings = ModelSettings { models: store.cached_models()?, keys: store.api_keys()? };
+        let models =
+            store.cached_model_bodies()?.iter().filter_map(|b| serde_json::from_str::<Model>(b).ok()).filter(|m| PROVIDERS.iter().any(|p| p.id == m.provider)).collect();
+        let settings = ModelSettings { models, keys: store.api_keys()? };
         Ok(Arc::new(Self {
             directory,
             config,
@@ -257,6 +258,7 @@ impl Server {
             max_output: self.config.max_output_tokens,
             effort: info.effort,
             cache_key: format!("thread-{}", info.id),
+            tools: crate::tools::schema::definitions().into(),
         };
         let limits =
             RunLimits { steps: self.config.max_steps, budget_nanousd: self.config.run_budget_nanousd };
@@ -322,7 +324,9 @@ impl Server {
         let result = (|| -> Result<()> {
             let previous = lock(&self.settings).models.clone();
             let models = crate::catalog::refresh(&previous, &|env| lock(&self.settings).key(env))?;
-            lock(&self.store).cache_models(&models)?;
+            let bodies: Vec<String> =
+                models.iter().map(serde_json::to_string).collect::<serde_json::Result<Vec<_>>>()?;
+            lock(&self.store).cache_model_bodies(&bodies)?;
             lock(&self.settings).models = models;
             Ok(())
         })();

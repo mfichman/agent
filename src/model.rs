@@ -154,7 +154,7 @@ impl Rates {
 /// One provider API's request and reply format, implemented once per API in `model::*`.
 /// `HttpModel` does everything the APIs share: history, caching, HTTP, errors, and pricing.
 trait ApiFormat: Sync {
-    fn build(&self, model: &str, system: &str, messages: &[Message], max_output: u32) -> Value;
+    fn build(&self, model: &str, system: &str, messages: &[Message], tools: &[Value], max: u32) -> Value;
     fn parse(&self, value: &Value) -> Result<Completion>;
     /// Sets the API's own reasoning setting for a native thinking level.
     fn reasoning(&self, body: &mut Value, level: &str);
@@ -196,6 +196,7 @@ pub struct HttpModel {
     pub effort: Effort,
     /// Names the conversation for the provider's cache, such as `thread-12`.
     pub cache_key: String,
+    pub tools: std::sync::Arc<[Value]>,
 }
 
 impl HttpModel {
@@ -257,7 +258,7 @@ impl HttpModel {
         let messages = self.history(messages);
         let max = self.model.max_output_tokens.unwrap_or(self.max_output).min(self.max_output);
         let (api, model) = (self.model.provider().api, &self.model.model);
-        let mut body = api.format().build(model, system, &messages, max);
+        let mut body = api.format().build(model, system, &messages, &self.tools, max);
         // Routes this chat's requests to a server that already holds its cache.
         if self.model.provider == "openai" && !self.cache_key.is_empty() {
             body["prompt_cache_key"] = json!(self.cache_key);
@@ -322,6 +323,7 @@ impl ModelProvider for HttpModel {
             max_output: self.max_output.min(1024),
             effort: Effort::Low,
             cache_key: String::new(),
+            tools: self.tools.clone(),
         };
         let mut body = reviewer.body(system, messages);
         if let Some(fields) = body.as_object_mut() {
@@ -357,8 +359,13 @@ impl ProviderError {
     fn new(status: u16, body: &str, retry_after: Option<Duration>) -> Self {
         let fields: Value = serde_json::from_str(body).unwrap_or_default();
         let fields = if fields["error"].is_object() { &fields["error"] } else { &fields };
-        let message = fields["message"].as_str().or(fields["detail"].as_str());
-        let message = message.map_or_else(|| crate::tools::clip(body, 300), str::to_owned);
+        let message = fields["message"].as_str().or(fields["detail"].as_str()).map_or_else(
+            || {
+                let end = body.floor_char_boundary(300.min(body.len()));
+                format!("{}{}", &body[..end], if end < body.len() { "\n[truncated]" } else { "" })
+            },
+            str::to_owned,
+        );
         Self { status, message, retry_after }
     }
 

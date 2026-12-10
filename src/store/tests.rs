@@ -411,3 +411,15 @@ fn memory_starts_empty_and_agent_can_reorganize_it_atomically() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn only_the_exact_key_matches() -> Result<()> {
+    let identity = crate::wire::Identity::generate("wss://agent.example/rpc")?;
+    let key = identity.key_bytes();
+    assert!(key_matches(&key, &identity.key));
+    let other = crate::wire::Identity::generate("wss://agent.example/rpc")?;
+    assert!(!key_matches(&key, &other.key));
+    assert!(!key_matches(&key, &identity.key[1..]));
+    assert!(!key_matches(&key, ""));
+    Ok(())
+}

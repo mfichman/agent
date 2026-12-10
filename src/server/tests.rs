@@ -10,7 +10,7 @@ fn native_ui_keeps_its_key_in_the_daemon_store_and_rekeys_after_revocation() -> 
     let first = local_identity(dir.path(), address)?;
     assert_eq!(first.key, local_identity(dir.path(), address)?.key);
     assert!(!dir.path().join("client.toml").exists());
-    Store::open(dir.path())?.0.execute("DELETE FROM paired_devices WHERE name='local-desktop'", [])?;
+    assert!(Store::open(dir.path())?.revoke_device("local-desktop")?);
     assert_ne!(first.key, local_identity(dir.path(), address)?.key);
     Ok(())
 }
@@ -32,7 +32,7 @@ fn folder_listings_show_only_subfolders_sorted_and_end_with_a_separator() -> Res
 
 /// Caches a discovered model for each of these providers, and a key for the first.
 fn cache_models(dir: &Path, providers: &[&str]) -> Result<()> {
-    let mut store = Store::open(dir)?;
+    let store = Store::open(dir)?;
     let models: Vec<_> = providers
         .iter()
         .map(|provider| Model {
@@ -47,7 +47,9 @@ fn cache_models(dir: &Path, providers: &[&str]) -> Result<()> {
             endpoint: None,
         })
         .collect();
-    store.cache_models(&models)?;
+    store.cache_model_bodies(
+        &models.iter().map(serde_json::to_string).collect::<serde_json::Result<Vec<_>>>()?,
+    )?;
     let key = PROVIDERS.iter().find(|p| p.id == providers[0]).unwrap().key_env;
     store.set_api_key(key, "test")?;
     Ok(())
