@@ -121,13 +121,13 @@ fn spawning_respects_cancellation_and_capacity_without_leaving_partial_threads()
     assert!(server.scheduler.spawn_thread(parent, "worker", Some("  ")).is_err());
     assert!(server.scheduler.spawn_thread(parent, "worker", Some(&"x".repeat(16385))).is_err());
     assert_eq!(store.threads()?.len(), 1);
-    for _ in 0..3 {
+    for _ in 0..7 {
         let id = store.create_thread(1, "other", "fake")?;
         lock(&server.scheduler.runs).insert(id, Arc::new(AtomicBool::new(false)));
     }
     let error = server.scheduler.spawn_thread(parent, "worker", Some("Do work")).unwrap_err();
-    assert_eq!(error.to_string(), "At most four runs may execute at once");
-    assert_eq!(store.threads()?.len(), 4);
+    assert_eq!(error.to_string(), "At most eight runs may execute at once");
+    assert_eq!(store.threads()?.len(), 8);
     let (idle, _) = server.scheduler.spawn_thread(parent, "idle", None)?;
     assert_eq!(store.thread(idle)?.state, ThreadState::Idle);
     server.handle(Request::Cancel { thread: parent })?;
@@ -135,7 +135,7 @@ fn spawning_respects_cancellation_and_capacity_without_leaving_partial_threads()
         server.scheduler.spawn_thread(parent, "cancelled", None).unwrap_err().to_string(),
         "Parent run cancelled"
     );
-    assert_eq!(store.threads()?.len(), 5);
+    assert_eq!(store.threads()?.len(), 9);
     Ok(())
 }
 

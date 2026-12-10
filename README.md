@@ -93,7 +93,7 @@ The agent has three tools for app state and threads:
 - `send_thread_message(thread_id, text)` queues a persistent message to another thread and returns its message ID. The harness supplies the sender's thread ID. Both threads must be in the same project; messages contain up to 16 KiB of text.
 - `spawn_thread(title, task?)` creates a thread in the current project with the same model and thinking level. For example, ask “Create a thread called API review and have it review our error handling.” Omit the task to create an idle thread. With a task, the new thread starts an independent run and gets the task as an attributed message from the parent, not as a user message. The tool returns the new thread ID and whether it started. The thread appears in the project sidebar and can be opened or stopped like any other thread.
 
-The agent is instructed to spawn only when explicitly asked or approved in the current user turn. The daemon rejects spawn calls during delegated runs and allows up to three new threads per user turn. A task requires a free slot under the daemon's four-run limit; if all slots are occupied, no thread is created for that task. Each started thread has its own run budget and does not stop when the parent finishes or is stopped. Started child threads get a separate Git worktree when one can be created. The tool reports its path or tells you when the child shares the project directory.
+The agent is instructed to spawn only when explicitly asked or approved in the current user turn. The daemon rejects spawn calls during delegated runs and allows up to eight new threads per user turn. A task requires a free slot under the daemon's eight-run limit; if all slots are occupied, no thread is created for that task. Each started thread has its own run budget and does not stop when the parent finishes or is stopped. Started child threads get a separate Git worktree when one can be created. The tool reports its path or tells you when the child shares the project directory.
 
 The public views are `app_projects`, `app_threads`, `app_messages`, `app_usage`, `app_inbox`, and `app_schema`. For example:
 
@@ -160,7 +160,7 @@ Each pairing generates a random device ID and 256-bit key. Every request carries
 
 Each WebSocket connection carries one versioned MessagePack request and its reply, up to 8 MiB. Upgrade daemon and clients together. Runs continue when clients disconnect; clients poll once a second for status, messages, and client queries.
 
-The daemon allows up to four concurrent runs, including multiple threads in the same project. Each thread can run only once at a time. Threads use the project folder unless a spawned thread has its own worktree. The process tool runs programs as the daemon's OS user. File-path checks and memory SQL restrictions do **not** constitute an OS sandbox.
+The daemon allows up to eight concurrent runs, including multiple threads in the same project. Each thread can run only once at a time. Threads use the project folder unless a spawned thread has its own worktree. The process tool runs programs as the daemon's OS user. File-path checks and memory SQL restrictions do **not** constitute an OS sandbox.
 
 ## Querying clients
 

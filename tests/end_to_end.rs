@@ -302,7 +302,7 @@ fn agent_spawns_an_idle_thread_and_an_independent_run_with_an_attributed_handoff
     };
     let parent = parent.thread.id;
     server.handle(Request::SetEffort { thread: parent, effort: Effort::Low })?;
-    let user = "Start a thread to review the project and create three idle threads";
+    let user = "Start a thread to review the project and create seven idle threads";
     server.handle(Request::Send { thread: parent, text: user.into() })?;
     let tool = |id, arguments: Value| json!({"id":id,"type":"function","function":{"name":"spawn_thread","arguments":arguments.to_string()}});
     let (mut socket, request) = accept_completion(&api)?;
@@ -314,6 +314,11 @@ fn agent_spawns_an_idle_thread_and_an_independent_run_with_an_attributed_handoff
             tool("idle", json!({"title":"Notes"})),
             tool("active", json!({"title":"Review", "task":"Review the project"})),
             tool("second-idle", json!({"title":"More notes"})),
+            tool("third-idle", json!({"title":"Extra notes 1"})),
+            tool("fourth-idle", json!({"title":"Extra notes 2"})),
+            tool("fifth-idle", json!({"title":"Extra notes 3"})),
+            tool("sixth-idle", json!({"title":"Extra notes 4"})),
+            tool("seventh-idle", json!({"title":"Extra notes 5"})),
             tool("over-limit", json!({"title":"One too many"})),
         ]}),
     )?;
@@ -330,12 +335,12 @@ fn agent_spawns_an_idle_thread_and_an_independent_run_with_an_attributed_handoff
                     request["messages"].as_array().unwrap().iter().find(|m| m["tool_call_id"] == id);
                 message.unwrap()["content"].as_str().unwrap()
             };
-            assert_eq!(result("over-limit"), "Error: At most 3 threads may be spawned per user turn");
+            assert_eq!(result("over-limit"), "Error: At most 8 threads may be spawned per user turn");
             receipts = Some((
                 serde_json::from_str::<Value>(result("idle"))?,
                 serde_json::from_str::<Value>(result("active"))?,
             ));
-            http_completion(&mut socket, json!({"role":"assistant","content":"Created three threads"}))?;
+            http_completion(&mut socket, json!({"role":"assistant","content":"Created eight threads"}))?;
         } else {
             let turns = user_turns(&request);
             assert_eq!(turns.len(), 1);
@@ -370,7 +375,7 @@ fn agent_spawns_an_idle_thread_and_an_independent_run_with_an_attributed_handoff
     let Response::Overview(overview) = server.handle(Request::List)? else {
         bail!("Expected overview");
     };
-    assert_eq!(overview.threads.len(), 4);
+    assert_eq!(overview.threads.len(), 9);
     for (id, title) in [(idle, "Notes"), (active, "Review")] {
         let info = overview.threads.iter().find(|t| t.id == id).unwrap();
         assert_eq!(info.title, title);
@@ -396,7 +401,7 @@ fn same_project_threads_can_run_concurrently_up_to_the_daemon_limit() -> Result<
         path: project.path().to_str().unwrap().into(),
     })?;
     let mut threads = Vec::new();
-    for i in 1..=5 {
+    for i in 1..=9 {
         let Response::Thread(view) = server.handle(Request::CreateThread {
             project: 1,
             title: format!("Chat {i}"),
@@ -412,7 +417,7 @@ fn same_project_threads_can_run_concurrently_up_to_the_daemon_limit() -> Result<
     let send = |thread| server.handle(Request::Send { thread, text: "Run the task".into() });
     let first = threads[0];
     assert!(matches!(send(first)?, Response::Ok));
-    for &id in &threads[1..4] {
+    for &id in &threads[1..8] {
         assert!(matches!(send(id)?, Response::Ok));
     }
     let follow_up = |text: &str| server.handle(Request::Send { thread: first, text: text.into() });
@@ -430,11 +435,11 @@ fn same_project_threads_can_run_concurrently_up_to_the_daemon_limit() -> Result<
     let message = view.queued[1].id;
     assert!(server.handle(Request::RemoveQueuedMessage { thread: threads[1], message }).is_err());
     server.handle(Request::RemoveQueuedMessage { thread: first, message })?;
-    assert_eq!(send(threads[4]).unwrap_err().to_string(), "At most four runs may execute at once");
+    assert_eq!(send(threads[8]).unwrap_err().to_string(), "At most eight runs may execute at once");
 
-    // All four original runs must reach the provider without any of the follow-ups.
+    // All eight original runs must reach the provider without any of the follow-ups.
     let mut sockets = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..8 {
         let (socket, request) = accept_completion(&api)?;
         assert_eq!(user_turns(&request), ["Run the task"]);
         sockets.push(socket);
@@ -458,7 +463,7 @@ fn same_project_threads_can_run_concurrently_up_to_the_daemon_limit() -> Result<
     let view = wait_for_thread(|request| server.handle(request), first)?;
     assert!(view.queued.is_empty());
     assert_eq!(view.messages.last().unwrap().text, "Third answer");
-    for &id in &threads[1..4] {
+    for &id in &threads[1..8] {
         let view = wait_for_thread(|request| server.handle(request), id)?;
         assert_eq!(view.messages.last().unwrap().text, "Done");
     }

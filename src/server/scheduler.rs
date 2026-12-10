@@ -22,8 +22,8 @@ use std::{
 pub(super) type ActiveRuns = HashMap<i64, Arc<AtomicBool>>;
 
 pub(super) fn ensure_run_capacity(runs: &ActiveRuns) -> Result<()> {
-    if runs.len() >= 4 {
-        bail!("At most four runs may execute at once");
+    if runs.len() >= 8 {
+        bail!("At most eight runs may execute at once");
     }
     Ok(())
 }
@@ -37,7 +37,7 @@ pub(super) struct Scheduler {
     pub(super) directory: PathBuf,
 }
 
-const MAX_SPAWNED_THREADS_PER_TURN: usize = 3;
+const MAX_SPAWNED_THREADS_PER_TURN: usize = 8;
 
 fn create_worktree(project: &Path, thread_id: i64) -> Option<PathBuf> {
     let project = fs::canonicalize(project).ok()?;
