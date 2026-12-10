@@ -81,19 +81,50 @@
       } catch {}
     });
     window.addEventListener('agent-paired', () => { document.getElementById('pairing').hidden = true; });
-    // GPUI reads the hidden textarea's caret from a document selectionchange
-    // listener. Forward iOS keyboard-trackpad notifications that it would miss.
+    // GPUI imports caret moves made in its hidden mirror textarea from a
+    // `selectionchange` listener on the document. iOS WebKit does not reliably
+    // deliver one there when the software keyboard moves the caret: holding
+    // the spacebar and dragging (keyboard trackpad) can fire no event at all,
+    // and element-targeted events need not bubble to the document. The canvas
+    // cursor then stayed put while the mirror caret moved, and the next
+    // mirror sync snapped it back. Forward any element notification, and
+    // also poll the mirror's selection so a caret move with no event still
+    // reaches GPUI. It ignores a notification matching the selection it
+    // already stored, so duplicates (a forwarded event that also bubbles to
+    // it, a poll tick after GPUI itself moved the caret) are harmless.
     const iosKeyboard = /iPhone|iPad|iPod/.test(navigator.userAgent)
       || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     if (iosKeyboard) {
-      const mirrorSelectionChanged = (event) => {
-        const target = event.target;
-        if (target !== document.activeElement || target?.tagName !== 'TEXTAREA' || target.id === 'pairing-link') return;
-        if (event.type === 'selectionchange' && event.bubbles) return;
-        document.dispatchEvent(new Event('selectionchange'));
+      const mirror = () => {
+        const active = document.activeElement;
+        return active?.tagName === 'TEXTAREA' && active.id !== 'pairing-link' ? active : null;
       };
-      window.addEventListener('selectionchange', mirrorSelectionChanged, true);
-      window.addEventListener('select', mirrorSelectionChanged, true);
+      const notifySelection = () => document.dispatchEvent(new Event('selectionchange'));
+      const forward = (event) => { if (event.target === mirror()) notifySelection(); };
+      window.addEventListener('selectionchange', forward, true);
+      window.addEventListener('select', forward, true);
+      // During an IME composition GPUI defers selection imports until
+      // compositionend, which adopts the element state itself, so leave the
+      // polled baseline stale while composing rather than consuming the move.
+      let composing = false;
+      window.addEventListener('compositionstart', () => { composing = true; }, true);
+      window.addEventListener('compositionend', () => { composing = false; }, true);
+      let polled = null;
+      setInterval(() => {
+        const element = mirror();
+        if (!element || typeof element.selectionStart !== 'number' || typeof element.selectionEnd !== 'number') {
+          polled = null;
+          return;
+        }
+        const selection = [element.selectionStart, element.selectionEnd];
+        if (polled?.element !== element) {
+          polled = { element, selection };
+          return;
+        }
+        if (composing || selection[0] === polled.selection[0] && selection[1] === polled.selection[1]) return;
+        polled.selection = selection;
+        notifySelection();
+      }, 50);
     }
     // The app imports a #pair= fragment at startup, so reloading with it pairs the device.
     const pair = () => {
