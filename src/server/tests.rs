@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::Model;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 #[test]
 fn native_ui_keeps_its_key_in_the_daemon_store_and_rekeys_after_revocation() -> Result<()> {
@@ -113,25 +114,25 @@ fn spawning_respects_cancellation_and_capacity_without_leaving_partial_threads()
     store.create_project("test", dir.path().to_str().unwrap())?;
     let parent = store.create_thread(1, "parent", "fake")?;
     store.start(parent, "Start another thread")?;
-    lock(&server.runs).insert(parent, Arc::new(AtomicBool::new(false)));
+    lock(&server.scheduler.runs).insert(parent, Arc::new(AtomicBool::new(false)));
 
-    assert!(server.spawn_thread(parent, "  ", None).is_err());
-    assert!(server.spawn_thread(parent, &"x".repeat(257), None).is_err());
-    assert!(server.spawn_thread(parent, "worker", Some("  ")).is_err());
-    assert!(server.spawn_thread(parent, "worker", Some(&"x".repeat(16385))).is_err());
+    assert!(server.scheduler.spawn_thread(parent, "  ", None).is_err());
+    assert!(server.scheduler.spawn_thread(parent, &"x".repeat(257), None).is_err());
+    assert!(server.scheduler.spawn_thread(parent, "worker", Some("  ")).is_err());
+    assert!(server.scheduler.spawn_thread(parent, "worker", Some(&"x".repeat(16385))).is_err());
     assert_eq!(store.threads()?.len(), 1);
     for _ in 0..3 {
         let id = store.create_thread(1, "other", "fake")?;
-        lock(&server.runs).insert(id, Arc::new(AtomicBool::new(false)));
+        lock(&server.scheduler.runs).insert(id, Arc::new(AtomicBool::new(false)));
     }
-    let error = server.spawn_thread(parent, "worker", Some("Do work")).unwrap_err();
+    let error = server.scheduler.spawn_thread(parent, "worker", Some("Do work")).unwrap_err();
     assert_eq!(error.to_string(), "At most four runs may execute at once");
     assert_eq!(store.threads()?.len(), 4);
-    let (idle, _) = server.spawn_thread(parent, "idle", None)?;
+    let (idle, _) = server.scheduler.spawn_thread(parent, "idle", None)?;
     assert_eq!(store.thread(idle)?.state, ThreadState::Idle);
     server.handle(Request::Cancel { thread: parent })?;
     assert_eq!(
-        server.spawn_thread(parent, "cancelled", None).unwrap_err().to_string(),
+        server.scheduler.spawn_thread(parent, "cancelled", None).unwrap_err().to_string(),
         "Parent run cancelled"
     );
     assert_eq!(store.threads()?.len(), 5);
@@ -148,7 +149,7 @@ fn restart_recovers_running_threads_without_starting_their_queue() -> Result<()>
     store.start(thread, "Interrupted task")?;
     store.enqueue(thread, "Pending task")?;
     let server = Server::new(dir.path().into(), Config::load(dir.path())?)?;
-    assert!(lock(&server.runs).is_empty());
+    assert!(lock(&server.scheduler.runs).is_empty());
     let view = store.view(thread)?;
     assert_eq!(view.thread.state, ThreadState::Stopped);
     assert_eq!(view.messages.len(), 2);

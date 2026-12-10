@@ -1,21 +1,19 @@
 use crate::{
-    agent::{self, RunContext, RunLimits},
     connected_clients::ConnectedClients,
     lock,
-    model::{HttpModel, Model, PROVIDERS},
+    model::{Model, PROVIDERS},
     protocol::*,
-    store::{SqliteMemory, Store},
+    store::Store,
     wire,
 };
 use anyhow::{bail, Context, Result};
 use std::{
-    cell::Cell,
     collections::BTreeMap,
     fs,
     net::{TcpListener, TcpStream},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     time::Duration,
@@ -26,12 +24,9 @@ mod setup;
 mod transport;
 mod web;
 
-use scheduler::{ensure_run_capacity, ActiveRuns};
 pub use setup::{init, local_identity, pair, secret, Config, Pairing};
 pub use transport::tls_config;
 use transport::Connection;
-
-const MAX_SPAWNED_THREADS_PER_TURN: usize = 3;
 
 /// Lists subfolders by name, sorted, for the client's folder picker.
 fn list_directory(path: &str) -> Result<Directory> {
@@ -61,27 +56,84 @@ fn list_directory(path: &str) -> Result<Directory> {
 pub struct Server {
     pub directory: PathBuf,
     pub config: Config,
-    // When holding multiple locks, acquire runs, then store, then settings.
-    store: Mutex<Store>,
-    runs: Mutex<ActiveRuns>,
-    settings: Mutex<ModelSettings>,
-    pub clients: ConnectedClients,
+    // Settings/Scheduler own their locks; never hold them across model/network calls; store briefly.
+    store: Arc<Mutex<Store>>,
+    settings: Arc<Settings>,
+    scheduler: Arc<scheduler::Scheduler>,
+    pub clients: Arc<ConnectedClients>,
 }
 
-struct ModelSettings {
+pub(super) struct Settings {
+    inner: Mutex<SettingsInner>,
+}
+
+struct SettingsInner {
     models: Vec<Model>,
     /// Keys saved in Settings, by variable name.
     keys: BTreeMap<String, String>,
 }
 
-impl ModelSettings {
+impl Settings {
+    fn new(models: Vec<Model>, keys: BTreeMap<String, String>) -> Self {
+        Self { inner: Mutex::new(SettingsInner { models, keys }) }
+    }
     /// A saved key wins over the daemon's environment.
     fn key(&self, env: &str) -> Option<String> {
-        self.keys.get(env).cloned().or_else(|| std::env::var(env).ok()).filter(|key| !key.trim().is_empty())
+        lock(&self.inner).key(env)
     }
+    fn model(&self, name: &str) -> Option<Model> {
+        let inner = lock(&self.inner);
+        inner.models.iter().find(|m| m.name == name && inner.key(m.provider().key_env).is_some()).cloned()
+    }
+    fn models(&self) -> Vec<Model> {
+        lock(&self.inner).models.clone()
+    }
+    fn snapshot(&self) -> (Vec<Model>, Vec<ProviderStatus>) {
+        let inner = lock(&self.inner);
+        let providers = PROVIDERS.iter().map(|p| ProviderStatus {
+            name: p.name.into(),
+            key_env: p.key_env.into(),
+            source: if inner.keys.contains_key(p.key_env) {
+                ProviderSource::Saved
+            } else if inner.key(p.key_env).is_some() {
+                ProviderSource::Environment
+            } else {
+                ProviderSource::None
+            },
+        });
+        let models =
+            inner.models.iter().filter(|m| inner.key(m.provider().key_env).is_some()).cloned().collect();
+        (models, providers.collect())
+    }
+    fn set_key_saved(&self, env: &str, key: &str) {
+        let mut inner = lock(&self.inner);
+        if key.trim().is_empty() {
+            inner.keys.remove(env);
+        } else {
+            inner.keys.insert(env.into(), key.trim().into());
+        }
+    }
+    fn replace_models(&self, models: Vec<Model>) {
+        lock(&self.inner).models = models;
+    }
+    /// Refreshes the model list from providers that have keys.
+    fn discover(&self, store: &Mutex<Store>) {
+        if let Err(error) = (|| -> Result<()> {
+            let models = crate::catalog::refresh(&self.models(), &|env| self.key(env))?;
+            let bodies: Vec<String> =
+                models.iter().map(serde_json::to_string).collect::<serde_json::Result<Vec<_>>>()?;
+            lock(store).cache_model_bodies(&bodies)?;
+            self.replace_models(models);
+            Ok(())
+        })() {
+            eprintln!("Model discovery: {error:#}; keeping cached models");
+        }
+    }
+}
 
-    fn model(&self, name: &str) -> Option<&Model> {
-        self.models.iter().find(|m| m.name == name && self.key(m.provider().key_env).is_some())
+impl SettingsInner {
+    fn key(&self, env: &str) -> Option<String> {
+        self.keys.get(env).cloned().or_else(|| std::env::var(env).ok()).filter(|key| !key.trim().is_empty())
     }
 }
 
@@ -96,54 +148,41 @@ impl Server {
         }
         let models =
             store.cached_model_bodies()?.iter().filter_map(|b| serde_json::from_str::<Model>(b).ok()).filter(|m| PROVIDERS.iter().any(|p| p.id == m.provider)).collect();
-        let settings = ModelSettings { models, keys: store.api_keys()? };
-        Ok(Arc::new(Self {
-            directory,
-            config,
-            store: Mutex::new(store),
+        let settings = Arc::new(Settings::new(models, store.api_keys()?));
+        let store = Arc::new(Mutex::new(store));
+        let clients = Arc::new(ConnectedClients::default());
+        let scheduler = Arc::new(scheduler::Scheduler {
             runs: Mutex::default(),
-            settings: Mutex::new(settings),
-            clients: ConnectedClients::default(),
-        }))
+            store: store.clone(),
+            settings: settings.clone(),
+            clients: clients.clone(),
+            config: config.clone(),
+            directory: directory.clone(),
+        });
+        Ok(Arc::new(Self { directory, config, store, settings, scheduler, clients }))
     }
 
     pub fn handle(self: &Arc<Self>, request: Request) -> Result<Response> {
         match request {
             Request::PollClient { .. } => bail!("Client polling requires an authenticated connection"),
             Request::List => {
+                let (models, providers) = self.settings.snapshot();
                 let store = lock(&self.store);
-                let settings = lock(&self.settings);
-                let models = settings.models.iter().filter(|m| settings.model(&m.name).is_some());
-                let providers = PROVIDERS.iter().map(|p| ProviderStatus {
-                    name: p.name.into(),
-                    key_env: p.key_env.into(),
-                    source: if settings.keys.contains_key(p.key_env) {
-                        ProviderSource::Saved
-                    } else if settings.key(p.key_env).is_some() {
-                        ProviderSource::Environment
-                    } else {
-                        ProviderSource::None
-                    },
-                });
                 Ok(Response::Overview(Overview {
-                    models: models.map(Model::info).collect(),
+                    models: models.iter().map(Model::info).collect(),
                     projects: store.projects()?,
                     threads: store.threads()?,
-                    providers: providers.collect(),
+                    providers,
                 }))
             }
             Request::SetKey { key_env, key } => {
                 if !PROVIDERS.iter().any(|p| p.key_env == key_env) {
                     bail!("Unknown provider key");
                 }
-                {
-                    let store = lock(&self.store);
-                    store.set_api_key(&key_env, &key)?;
-                    lock(&self.settings).keys = store.api_keys()?;
-                }
-                // Look up the new provider's models without waiting for the hourly refresh.
+                lock(&self.store).set_api_key(&key_env, &key)?;
+                self.settings.set_key_saved(&key_env, &key);
                 let server = self.clone();
-                std::thread::spawn(move || server.discover());
+                std::thread::spawn(move || server.settings.discover(&server.store));
                 Ok(Response::Ok)
             }
             Request::CreateProject { name, path } => {
@@ -152,139 +191,37 @@ impl Server {
             }
             Request::ListDirectory { path } => Ok(Response::Directory(list_directory(&path)?)),
             Request::DeleteProject { project } => {
-                // Holding the run lock keeps a chat in this project from starting meanwhile.
-                let _runs = lock(&self.runs);
-                let mut store = lock(&self.store);
-                store.delete_project(project)?;
-                Ok(Response::Ok)
+                self.scheduler.delete_project(project).map(|()| Response::Ok)
             }
             Request::CreateThread { project, title, model } => {
                 let store = lock(&self.store);
-                if lock(&self.settings).model(&model).is_none() {
+                if self.settings.model(&model).is_none() {
                     bail!("Unknown model, or its provider has no key");
                 }
                 let id = store.create_thread(project, &title, &model)?;
                 Ok(Response::Thread(store.view(id)?))
             }
-            Request::DeleteThread { thread } => {
-                let runs = lock(&self.runs);
-                if runs.contains_key(&thread) {
-                    bail!("Stop the thread before deleting it");
-                }
-                let mut store = lock(&self.store);
-                store.delete_thread(thread)?;
-                Ok(Response::Ok)
-            }
+            Request::DeleteThread { thread } => self.scheduler.delete_thread(thread).map(|()| Response::Ok),
             Request::DeleteThreadsBelow { thread } => {
-                // Starting and finishing runs both take this lock, so the store's running-state
-                // check remains valid through deletion.
-                let _runs = lock(&self.runs);
-                let mut store = lock(&self.store);
-                store.delete_threads_below(thread)?;
-                Ok(Response::Ok)
+                self.scheduler.delete_threads_below(thread).map(|()| Response::Ok)
             }
             Request::Open { thread } => Ok(Response::Thread(lock(&self.store).view(thread)?)),
             Request::GetAttachment { thread, attachment } => {
                 Ok(Response::Attachment(lock(&self.store).attachment(thread, attachment)?))
             }
             Request::SetModel { thread, model } => {
-                let _runs = lock(&self.runs);
-                let store = lock(&self.store);
-                if lock(&self.settings).model(&model).is_none() {
-                    bail!("Unknown model, or its provider has no key");
-                }
-                store.set_model(thread, &model)?;
-                Ok(Response::Thread(store.view(thread)?))
+                self.scheduler.set_model(thread, &model).map(Response::Thread)
             }
             Request::SetEffort { thread, effort } => {
-                let _runs = lock(&self.runs);
-                let store = lock(&self.store);
-                store.set_effort(thread, effort)?;
-                Ok(Response::Thread(store.view(thread)?))
+                self.scheduler.set_effort(thread, &effort).map(Response::Thread)
             }
-            Request::Cancel { thread } => {
-                if let Some(cancel) = lock(&self.runs).get(&thread) {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                Ok(Response::Ok)
-            }
-            Request::Send { thread, text } => {
-                let mut runs = lock(&self.runs);
-                let mut store = lock(&self.store);
-                // A paused queue also takes new messages, but only ResumeQueue can restart it.
-                if runs.contains_key(&thread) || store.has_queued(thread)? {
-                    store.enqueue(thread, &text)?;
-                } else {
-                    ensure_run_capacity(&runs)?;
-                    let (info, model) = self.thread_model(&store, thread)?;
-                    store.start(thread, &text)?;
-                    self.launch_turns(&mut runs, info, model);
-                }
-                Ok(Response::Ok)
-            }
+            Request::Cancel { thread } => self.scheduler.cancel(thread).map(|()| Response::Ok),
+            Request::Send { thread, text } => self.scheduler.send(thread, &text).map(|()| Response::Ok),
             Request::RemoveQueuedMessage { thread, message } => {
-                let _runs = lock(&self.runs);
-                let store = lock(&self.store);
-                store.remove_queued(thread, message)?;
-                Ok(Response::Ok)
+                self.scheduler.remove_queued(thread, message).map(|()| Response::Ok)
             }
-            Request::ResumeQueue { thread } => {
-                let mut runs = lock(&self.runs);
-                let mut store = lock(&self.store);
-                if !runs.contains_key(&thread) && store.has_queued(thread)? {
-                    ensure_run_capacity(&runs)?;
-                    let (info, model) = self.thread_model(&store, thread)?;
-                    store.start_next(thread)?;
-                    self.launch_turns(&mut runs, info, model);
-                }
-                Ok(Response::Ok)
-            }
+            Request::ResumeQueue { thread } => self.scheduler.resume_queue(thread).map(|()| Response::Ok),
         }
-    }
-
-    fn thread_model(&self, store: &Store, thread: i64) -> Result<(Thread, Model)> {
-        let info = store.thread(thread)?;
-        let model = lock(&self.settings)
-            .model(&info.model)
-            .context("This chat's model is unavailable; choose another")?
-            .clone();
-        Ok((info, model))
-    }
-
-    fn run_turn(self: &Arc<Self>, info: &Thread, model: &Model, cancelled: &AtomicBool) -> Result<()> {
-        let provider = HttpModel {
-            model: model.clone(),
-            key: lock(&self.settings).key(model.provider().key_env),
-            max_output: self.config.max_output_tokens,
-            effort: info.effort,
-            cache_key: format!("thread-{}", info.id),
-            tools: crate::tools::schema::definitions().into(),
-        };
-        let limits =
-            RunLimits { steps: self.config.max_steps, budget_nanousd: self.config.run_budget_nanousd };
-        let mut memory = SqliteMemory::open(&self.directory.join("memory.sqlite"))?;
-        let spawned = Cell::new(0);
-        let spawn_thread = |title: &str, task: Option<&str>| {
-            if spawned.get() >= MAX_SPAWNED_THREADS_PER_TURN {
-                bail!("At most {MAX_SPAWNED_THREADS_PER_TURN} threads may be spawned per user turn");
-            }
-            let spawned_thread = self.spawn_thread(info.id, title, task)?;
-            spawned.set(spawned.get() + 1);
-            Ok(spawned_thread)
-        };
-        agent::run(
-            info.id,
-            model,
-            &provider,
-            &limits,
-            RunContext {
-                cancelled,
-                memory: &mut memory,
-                clients: &self.clients,
-                spawn_thread: Some(&spawn_thread),
-                store: &self.store,
-            },
-        )
     }
 
     pub fn connection(self: &Arc<Self>, socket: TcpStream, tls: Arc<rustls::ServerConfig>) -> Result<()> {
@@ -319,22 +256,6 @@ impl Server {
         Ok(())
     }
 
-    /// Refreshes the model list from providers that have keys.
-    fn discover(&self) {
-        let result = (|| -> Result<()> {
-            let previous = lock(&self.settings).models.clone();
-            let models = crate::catalog::refresh(&previous, &|env| lock(&self.settings).key(env))?;
-            let bodies: Vec<String> =
-                models.iter().map(serde_json::to_string).collect::<serde_json::Result<Vec<_>>>()?;
-            lock(&self.store).cache_model_bodies(&bodies)?;
-            lock(&self.settings).models = models;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            eprintln!("Model discovery: {error:#}; keeping cached models");
-        }
-    }
-
     pub fn serve(self: Arc<Self>) -> Result<()> {
         let tls = transport::tls_config(
             &self.directory.join(&self.config.cert),
@@ -353,7 +274,7 @@ impl Server {
         let weak = Arc::downgrade(&self);
         std::thread::spawn(move || {
             while let Some(server) = weak.upgrade() {
-                server.discover();
+                server.settings.discover(&server.store);
                 drop(server);
                 std::thread::sleep(Duration::from_secs(3600));
             }

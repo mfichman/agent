@@ -67,7 +67,7 @@ fn agent_queries_client_state_and_user_answers_over_authenticated_sockets() -> R
         app: &std::sync::Mutex::new(store),
         thread: origin,
         cancelled: &cancelled,
-        clients: &server.clients,
+        clients: &*server.clients,
         spawn_thread: None,
     };
     let response: ClientResponse = serde_json::from_str(
@@ -91,7 +91,7 @@ fn agent_queries_client_state_and_user_answers_over_authenticated_sockets() -> R
             app: &std::sync::Mutex::new(store),
             thread: origin,
             cancelled: &AtomicBool::new(false),
-            clients: &daemon.clients,
+            clients: &*daemon.clients,
             spawn_thread: None,
         };
         let result=tools.call(&ToolCall {id:"question".into(),name:"client_query".into(),arguments:json!({"client_id":id,"kind":"ask","thread":999,"question":"Which language?","choices":["Rust","C"]})})?;
