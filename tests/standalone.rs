@@ -1,9 +1,9 @@
 #![cfg(all(feature = "host", feature = "ui"))]
 mod common;
 use agent::{
-    client::Agent,
     model::PROVIDERS,
     protocol::{Request, Response},
+    session::Agent,
     wire::{Identity, RemoteAgent},
 };
 use anyhow::{Context, Result};

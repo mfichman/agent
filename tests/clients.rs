@@ -1,9 +1,9 @@
 #![cfg(feature = "host")]
 mod common;
 use ::agent::{
-    client::{self, Action, Clients, Event, Incoming},
     protocol::*,
     server::{Config, Server},
+    session::{self, Action, Event, Incoming},
     store::{SqliteMemory, Store},
     tools::Tools,
 };
@@ -27,7 +27,7 @@ fn agent_queries_client_state_and_user_answers_over_authenticated_sockets() -> R
     let serving = common::serve(server.clone(), listener)?;
     let (observed, queries) = mpsc::channel();
     let (events, receive) = mpsc::channel();
-    let actions = client::spawn(
+    let actions = session::spawn(
         move |_| Ok(Box::new(agent.lock().unwrap().take().unwrap())),
         vec!["state".into(), "ask".into()],
         move |message| match message {

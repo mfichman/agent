@@ -2,7 +2,7 @@
 //! without a daemon, keys or model calls: `cargo run --example ui_preview`.
 //! Pass `running` to show a run in progress, `unread` for a background completion, or
 //! `question` or `approval` to show a pending client request.
-use ::agent::{session::Agent, protocol::*, ui};
+use ::agent::{protocol::*, session::Agent, ui};
 use anyhow::Result;
 use serde_json::json;
 use std::{
@@ -14,8 +14,8 @@ fn info(name: &str, label: &str) -> ModelInfo {
     ModelInfo { name: name.into(), label: label.into() }
 }
 
-fn provider(name: &str, key_env: &str, source: &str) -> Provider {
-    Provider { name: name.into(), key_env: key_env.into(), source: source.into() }
+fn provider(name: &str, key_env: &str, source: &str) -> ProviderStatus {
+    ProviderStatus { name: name.into(), key_env: key_env.into(), source: source.into() }
 }
 
 struct Fake {

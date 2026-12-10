@@ -1,10 +1,10 @@
 #![cfg(feature = "host")]
 mod common;
 use ::agent::{
-    client::Agent,
     protocol::*,
     server::{Config, Server},
-    store::{MemoryStore, SqliteMemory, SQL_DEFAULT_BYTES},
+    session::Agent,
+    store::{SqliteMemory, SQL_DEFAULT_BYTES},
 };
 use anyhow::{bail, Result};
 use serde_json::{json, Value};

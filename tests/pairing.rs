@@ -1,10 +1,10 @@
 #![cfg(feature = "host")]
 mod common;
 use agent::{
-    client::Agent,
     model::PROVIDERS,
     protocol::{Request, Response},
     server::Config,
+    session::Agent,
     wire::{Identity, RemoteAgent},
 };
 use anyhow::{Context, Result};

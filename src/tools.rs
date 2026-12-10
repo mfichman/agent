@@ -3,20 +3,22 @@ use crate::{
     lock,
     protocol::{AttachmentImage, ToolCall, ToolImage},
     protocol::{ClientRequest, ClientResponse, RunCommand, RUN_APPROVAL_CAPABILITY},
-    store::{SQL_DEFAULT_BYTES, SQL_MAX_BYTES, SQL_MIN_BYTES, SqliteMemory, Store},
+    store::{SqliteMemory, Store, SQL_DEFAULT_BYTES, SQL_MAX_BYTES, SQL_MIN_BYTES},
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
     path::{Component, Path, PathBuf},
-    sync::{atomic::{AtomicBool, Ordering}, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
 };
 
 mod fs;
 mod image;
-mod process;
 mod network;
+mod process;
 
 pub fn definitions() -> Vec<Value> {
     let string = json!({"type":"string"});
@@ -169,7 +171,8 @@ impl Tools<'_> {
         if self.cancelled.load(Ordering::Relaxed) {
             bail!("Run cancelled");
         }
-        let result = process::run(self.root, &command.program, &command.args, command.timeout_secs, self.cancelled)?;
+        let result =
+            process::run(self.root, &command.program, &command.args, command.timeout_secs, self.cancelled)?;
         Ok(ToolOutput { text: clip(&result, 32 * 1024), image: None, attachment: None })
     }
 
