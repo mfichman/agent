@@ -16,6 +16,7 @@ use std::{
 mod fs;
 mod image;
 mod network;
+mod policy;
 mod process;
 pub mod schema;
 
@@ -127,9 +128,24 @@ impl Tools<'_> {
             args: strings(args, "args")?,
             timeout_secs: args["timeout_secs"].as_u64().unwrap_or(60).clamp(1, 300),
         };
-        // The model review runs first (its SAFE path needs no prompt and learns nothing);
-        // a command the user previously approved then skips the prompt below.
-        if !review(&command)? && !lock(self.app).is_command_approved(&command)? {
+        // The deterministic policy runs first: clearly safe commands need neither
+        // the model review nor a prompt, and destructive ones always prompt (a
+        // learned approval or a SAFE review cannot override them, and approving
+        // one is never learned).
+        let tier = policy::classify(self.root, &command);
+        let allowed = match tier {
+            policy::Tier::Safe => true,
+            policy::Tier::Ask(_) => false,
+            // Learned approvals are checked before the review so a remembered
+            // command costs no model call; the review's SAFE path learns nothing.
+            policy::Tier::Review => {
+                // Bound first so the store lock is released before the review
+                // (which locks the store itself to record its usage).
+                let learned = lock(self.app).is_command_approved(&command)?;
+                learned || review(&command)?
+            }
+        };
+        if !allowed {
             if self.cancelled.is_cancelled() {
                 bail!("Run cancelled");
             }
@@ -139,12 +155,18 @@ impl Tools<'_> {
                 .into_iter()
                 .find(|client| client.capabilities.contains(&Capability::ApproveRun))
                 .context("Command requires approval, but no approval-capable workbench is connected")?;
-            let request = ClientRequest::ApproveRun { thread: self.thread, command: command.clone() };
+            let reason = match tier {
+                policy::Tier::Ask(reason) => reason.to_string(),
+                _ => "Model review did not auto-approve it".to_string(),
+            };
+            let request = ClientRequest::ApproveRun { thread: self.thread, command: command.clone(), reason };
             let response = self.clients.query(&client.id, request, self.cancelled)?;
             if !matches!(response, ClientResponse::RunApproval { approved: true }) {
                 bail!("User denied the command");
             }
-            lock(self.app).record_command_approval(&command)?;
+            if matches!(tier, policy::Tier::Review) {
+                lock(self.app).record_command_approval(&command)?;
+            }
         }
         if self.cancelled.is_cancelled() {
             bail!("Run cancelled");

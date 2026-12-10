@@ -42,6 +42,13 @@ impl Workbench {
                     .child(div().text_size(px(12.)).text_color(p.muted).truncate().child(origin))
                     .child(
                         div()
+                            .text_size(px(12.))
+                            .font_weight(semibold())
+                            .text_color(p.signal)
+                            .child(request.reason.clone()),
+                    )
+                    .child(
+                        div()
                             .id(("run-command", id))
                             .max_h((visible_bounds(window).size.height * 0.28).min(px(180.)))
                             .overflow_y_scroll()

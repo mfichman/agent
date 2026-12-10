@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 
 #[rustfmt::skip] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -142,7 +142,7 @@ pub struct Directory {
     pub folders: Vec<String>,
 }
 
-/// Pushed daemon-to-client on a subscribed stream (protocol v6).
+/// Pushed daemon-to-client on a subscribed stream (protocol v7).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServerEvent {
     /// Daemon state changed; clients refresh with List/Open on this, not on a timer.
@@ -168,7 +168,7 @@ pub struct ClientInfo {
 pub enum ClientRequest {
     State,
     Ask { thread: i64, question: String, choices: Vec<String> },
-    ApproveRun { thread: i64, command: RunCommand },
+    ApproveRun { thread: i64, command: RunCommand, reason: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

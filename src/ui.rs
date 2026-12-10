@@ -118,6 +118,7 @@ struct RunApproval {
     id: u64,
     thread: i64,
     command: RunCommand,
+    reason: String,
     reply: crate::session::QueryReply,
 }
 
@@ -456,8 +457,8 @@ impl Workbench {
                     self.reset_answer(window, cx);
                 }
             }
-            Incoming::Query { id, request: ClientRequest::ApproveRun { thread, command }, reply } => {
-                self.run_approvals.push_back(RunApproval { id, thread, command, reply });
+            Incoming::Query { id, request: ClientRequest::ApproveRun { thread, command, reason }, reply } => {
+                self.run_approvals.push_back(RunApproval { id, thread, command, reason, reply });
             }
             Incoming::Forget(id) => {
                 self.run_approvals.retain(|request| request.id != id);

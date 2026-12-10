@@ -309,6 +309,7 @@ fn main() -> Result<()> {
             }),
             "approval" => Some(ClientRequest::ApproveRun {
                 thread: 1,
+                reason: "Model review did not auto-approve it".into(),
                 command: RunCommand {
                     directory: "D:/Code/agent".into(),
                     program: "cargo".into(),

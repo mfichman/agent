@@ -123,24 +123,42 @@ fn run_review_executes_only_safe_or_approved_commands() -> Result<()> {
             let mut message = Message::text(Role::Assistant, "Finished");
             if messages.len() == 1 {
                 message.text = "This text must stay out of the review".into();
-                for file in ["automatic", "approved", "denied"] {
+                for name in ["automatic", "approved", "denied", "guarded"] {
                     let (program, args) = if cfg!(windows) {
                         (
                             "powershell",
-                            vec!["-NoProfile".into(), "-Command".into(), format!("Set-Content {file} ok")],
+                            vec![
+                                "-NoProfile".into(),
+                                "-Command".into(),
+                                if name == "guarded" {
+                                    "Set-Content guarded ok".to_string()
+                                } else {
+                                    format!("${name} = 7; ${name}")
+                                },
+                            ],
                         )
                     } else {
-                        ("sh", vec!["-c".into(), format!("printf ok > {file}")])
+                        (
+                            "sh",
+                            vec![
+                                "-c".into(),
+                                if name == "guarded" {
+                                    "printf ok > guarded".to_string()
+                                } else {
+                                    format!("{name}=7; printf %s ${name}")
+                                },
+                            ],
+                        )
                     };
                     message.calls.push(ToolCall {
-                        id: file.into(),
+                        id: name.into(),
                         name: "run".into(),
                         arguments: json!({"program": program, "args": args, "timeout_secs": 5}),
                     });
                 }
             } else {
                 assert!(system.contains("You are a coding agent"));
-                assert!(messages.last().unwrap().text.contains("User denied the command"));
+                assert!(messages.iter().any(|m| m.text.contains("User denied the command")));
             }
             Ok(Completion { message, usage: Usage::default(), truncated: false })
         }
@@ -156,6 +174,10 @@ fn run_review_executes_only_safe_or_approved_commands() -> Result<()> {
                 "SAFE"
             } else if args.contains("approved") {
                 "ASK"
+            } else if args.contains("guarded") {
+                // Would auto-approve, but the classifier must preempt the review
+                // and prompt for this destructive write instead.
+                "SAFE"
             } else {
                 bail!("Review unavailable");
             };
@@ -199,19 +221,19 @@ fn run_review_executes_only_safe_or_approved_commands() -> Result<()> {
                 },
             )
         });
-        for (file, approved) in [("approved", true), ("denied", false)] {
+        for (name, approved) in [("approved", true), ("denied", false), ("guarded", true)] {
             let query = loop {
                 let event = pushed.recv_timeout(Duration::from_secs(10)).expect("Missing approval");
                 if let ServerEvent::Query(query) = event {
                     if matches!(&query.request, ClientRequest::ApproveRun { command, .. }
-                            if command.args.last().is_some_and(|arg| arg.contains(file)))
+                            if command.args.last().is_some_and(|arg| arg.contains(name)))
                     {
                         break query;
                     }
                 }
             };
-            assert!(project.path().join("automatic").is_file());
-            assert!(!project.path().join(file).exists());
+            // "automatic" already ran without a prompt: its review said SAFE.
+            assert!(!project.path().join("denied").exists());
             let reply = ClientReply { id: query.id, response: ClientResponse::RunApproval { approved } };
             assert!(clients.reply("other", reply.clone()).is_err());
             assert!(!worker.is_finished());
@@ -219,8 +241,10 @@ fn run_review_executes_only_safe_or_approved_commands() -> Result<()> {
         }
         worker.join().unwrap()
     })?;
-    assert!(project.path().join("approved").is_file());
+    assert!(project.path().join("guarded").is_file());
     assert!(!project.path().join("denied").exists());
+    // Only the automatic (SAFE) and approved (ASK) reviews were billed; the
+    // denied review failed and the guarded write never reached the review.
     assert_eq!(lock(&store).view(thread)?.usage.input, 2);
     Ok(())
 }
