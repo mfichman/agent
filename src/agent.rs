@@ -7,17 +7,10 @@ use crate::{
     protocol::{Message, Role, RunCommand},
     store::{SqliteMemory, Store},
     tools::{SpawnThread, Tools},
+    CancelToken,
 };
 use anyhow::{bail, Result};
-use std::{
-    collections::HashSet,
-    path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, path::Path, sync::Mutex, time::Duration};
 
 pub struct RunLimits {
     pub steps: usize,
@@ -25,9 +18,9 @@ pub struct RunLimits {
 }
 
 pub struct RunContext<'a> {
-    pub cancelled: &'a AtomicBool,
+    pub cancelled: &'a CancelToken,
     pub memory: &'a mut SqliteMemory,
-    pub clients: &'a ConnectedClients,
+    pub clients: &'a std::sync::Arc<ConnectedClients>,
     pub spawn_thread: Option<&'a SpawnThread<'a>>,
     pub store: &'a Mutex<Store>,
 }
@@ -41,14 +34,14 @@ struct Caller<'a> {
     store: &'a Mutex<Store>,
     thread: i64,
     system: &'a str,
-    cancelled: &'a AtomicBool,
+    cancelled: &'a CancelToken,
     budget: u64,
     overhead: u64,
 }
 
 impl Caller<'_> {
     fn check(&self) -> Result<()> {
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.cancelled.is_cancelled() {
             bail!("Run cancelled");
         }
         if self.spent >= self.budget {
@@ -81,7 +74,7 @@ impl Caller<'_> {
                     self.record(&completion)?;
                     self.last_input =
                         (completion.usage.input > 0).then_some((estimated, completion.usage.input));
-                    if self.cancelled.load(Ordering::Relaxed) {
+                    if self.cancelled.is_cancelled() {
                         bail!("Run cancelled after the in-flight model call completed");
                     }
                     return Ok(completion);
@@ -102,20 +95,17 @@ impl Caller<'_> {
     }
 }
 
-/// Sleep for `delay`, polling the cancellation flag so a long server-suggested
-/// `Retry-After` never traps a cancelled run. Returns false when cancelled.
-fn sleep_cancellable(delay: Duration, cancelled: &AtomicBool) -> bool {
-    let started = Instant::now();
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            return false;
-        }
-        let remaining = delay.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return true;
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+/// Sleep for `delay`, waking immediately on cancellation (the token notifies its
+/// subscribers) so a long server-suggested `Retry-After` never traps a cancelled
+/// run. Returns false when cancelled.
+fn sleep_cancellable(delay: Duration, cancelled: &CancelToken) -> bool {
+    if cancelled.is_cancelled() {
+        return false;
     }
+    let (id, wake) = cancelled.subscribe();
+    let woken = wake.recv_timeout(delay).is_ok();
+    cancelled.unsubscribe(id);
+    !woken && !cancelled.is_cancelled()
 }
 
 pub fn run(

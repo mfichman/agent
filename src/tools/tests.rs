@@ -24,7 +24,7 @@ fn run_scrubs_api_key_env_but_preserves_path() -> Result<()> {
     return Ok(());
 
     std::env::set_var("AGENT_TEST_SENTINEL_API_KEY", "sentinel-secret-xyz");
-    let output = process::run(Path::new("."), program, &args, 10, &AtomicBool::new(false));
+    let output = process::run(Path::new("."), program, &args, 10, &CancelToken::new());
     std::env::remove_var("AGENT_TEST_SENTINEL_API_KEY");
     let output = output?;
     let parsed: Value = serde_json::from_str(&output)?;
@@ -42,14 +42,14 @@ fn sql_tools_return_valid_json_with_default_and_explicit_budgets() -> Result<()>
     let root = dir.path().canonicalize()?;
     let store = crate::store::Store::open(&root)?;
     let mut memory = SqliteMemory::open(&root.join("memory.sqlite"))?;
-    let cancelled = AtomicBool::new(false);
+    let cancelled = CancelToken::new();
     let mut tools = Tools {
         root: &root,
         memory: &mut memory,
         app: &std::sync::Mutex::new(store),
         thread: 1,
         cancelled: &cancelled,
-        clients: &crate::connected_clients::ConnectedClients::default(),
+        clients: &Arc::new(crate::connected_clients::ConnectedClients::default()),
         spawn_thread: None,
     };
     let sql = "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<150)
@@ -99,14 +99,14 @@ fn app_tools_bind_the_sender_to_the_current_thread() -> Result<()> {
     let sender = store.create_thread(1, "sender", "test")?;
     let recipient = store.create_thread(1, "recipient", "test")?;
     let mut memory = SqliteMemory::open(&root.join("memory.sqlite"))?;
-    let cancelled = AtomicBool::new(false);
+    let cancelled = CancelToken::new();
     let mut tools = Tools {
         root: &root,
         memory: &mut memory,
         app: &std::sync::Mutex::new(store),
         thread: sender,
         cancelled: &cancelled,
-        clients: &crate::connected_clients::ConnectedClients::default(),
+        clients: &Arc::new(crate::connected_clients::ConnectedClients::default()),
         spawn_thread: None,
     };
     let receipt: Value = serde_json::from_str(
@@ -143,8 +143,8 @@ fn read_file_budget_applies_to_explicit_counts_and_resumes_on_whole_lines() -> R
         memory: &mut memory,
         app: &std::sync::Mutex::new(store),
         thread: 1,
-        cancelled: &AtomicBool::new(false),
-        clients: &crate::connected_clients::ConnectedClients::default(),
+        cancelled: &CancelToken::new(),
+        clients: &Arc::new(crate::connected_clients::ConnectedClients::default()),
         spawn_thread: None,
     };
     let line = "🦀".repeat(150);
@@ -247,14 +247,14 @@ fn edits_are_unique_and_paths_stay_inside_project() -> Result<()> {
     let root = dir.path().canonicalize()?;
     let mut memory = SqliteMemory::open(&root.join("memory.sqlite"))?;
     let store = crate::store::Store::open(&root)?;
-    let cancelled = AtomicBool::new(false);
+    let cancelled = CancelToken::new();
     let mut tools = Tools {
         root: &root,
         memory: &mut memory,
         app: &std::sync::Mutex::new(store),
         thread: 1,
         cancelled: &cancelled,
-        clients: &crate::connected_clients::ConnectedClients::default(),
+        clients: &Arc::new(crate::connected_clients::ConnectedClients::default()),
         spawn_thread: None,
     };
     let call = |name: &str, arguments| ToolCall { id: "a".into(), name: name.into(), arguments };
@@ -277,8 +277,8 @@ fn view_image_routes_only_regular_images_inside_the_project() -> Result<()> {
         memory: &mut memory,
         app: &std::sync::Mutex::new(store),
         thread: 1,
-        cancelled: &AtomicBool::new(false),
-        clients: &crate::connected_clients::ConnectedClients::default(),
+        cancelled: &CancelToken::new(),
+        clients: &Arc::new(crate::connected_clients::ConnectedClients::default()),
         spawn_thread: None,
     };
     ::image::RgbImage::new(2200, 4).save(root.join("wide.png"))?;
@@ -318,7 +318,7 @@ fn process_output_and_cancellation_are_bounded() -> Result<()> {
     #[cfg(not(windows))]
     let (program, args) = ("sh", vec!["-c".into(), "printf hello".into()]);
     let result: Value =
-        serde_json::from_str(&process::run(dir.path(), program, &args, 10, &AtomicBool::new(false))?)?;
+        serde_json::from_str(&process::run(dir.path(), program, &args, 10, &CancelToken::new())?)?;
     assert_eq!(result["exit_code"], 0);
     assert!(result["stdout"].as_str().unwrap().contains("hello"));
     #[cfg(windows)]
@@ -327,7 +327,7 @@ fn process_output_and_cancellation_are_bounded() -> Result<()> {
     let args = vec!["-c".into(), "sleep 30".into()];
     let start = Instant::now();
     let result: Value =
-        serde_json::from_str(&process::run(dir.path(), program, &args, 1, &AtomicBool::new(false))?)?;
+        serde_json::from_str(&process::run(dir.path(), program, &args, 1, &CancelToken::new())?)?;
     assert_eq!(result["stopped"], true);
     assert!(start.elapsed() < Duration::from_secs(10));
     Ok(())

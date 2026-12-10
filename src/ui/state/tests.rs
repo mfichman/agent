@@ -51,7 +51,7 @@ fn completed_background_runs_stay_unread_until_their_transcript_is_shown() {
     activity.refresh(&threads);
     assert_eq!(activity.dot(1), None);
 
-    // A send acknowledged before a poll can still produce an unread completion.
+    // A send acknowledged before a refresh can still produce an unread completion.
     activity.observe(1, true, false);
     activity.refresh(&threads);
     assert_eq!(activity.dot(1), Some(ThreadDot::Unread));

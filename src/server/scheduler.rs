@@ -13,13 +13,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 
-pub(super) type ActiveRuns = HashMap<i64, Arc<AtomicBool>>;
+pub(super) type ActiveRuns = HashMap<i64, Arc<crate::CancelToken>>;
 
 pub(super) fn ensure_run_capacity(runs: &ActiveRuns) -> Result<()> {
     if runs.len() >= 8 {
@@ -79,7 +76,7 @@ impl Scheduler {
     ) -> Result<(i64, Option<PathBuf>)> {
         let (mut runs, mut store) = (lock(&self.runs), lock(&self.store));
         let cancelled = runs.get(&parent).context("Parent thread is not running")?;
-        if cancelled.load(Ordering::Relaxed) {
+        if cancelled.is_cancelled() {
             bail!("Parent run cancelled");
         }
         if task.is_none() {
@@ -114,7 +111,7 @@ impl Scheduler {
     /// One worker owns this thread's run slot for as long as it keeps draining its queue.
     pub(super) fn launch_turns(self: &Arc<Self>, runs: &mut ActiveRuns, mut info: Thread, mut model: Model) {
         let thread = info.id;
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(crate::CancelToken::new());
         runs.insert(thread, cancelled.clone());
         let scheduler = self.clone();
         std::thread::spawn(move || loop {
@@ -133,14 +130,14 @@ impl Scheduler {
     fn complete_turn(
         &self,
         thread: i64,
-        cancelled: &AtomicBool,
+        cancelled: &crate::CancelToken,
         result: Result<()>,
     ) -> Result<Option<(Thread, Model)>> {
         // Serialize cancellation, new sends, and handoff so we never lose a queued message or start two workers.
         let (mut runs, store) = (lock(&self.runs), lock(&self.store));
         let next = (|| {
             let mut error = result.err().map(|e| format!("{e:#}"));
-            if error.is_none() && cancelled.load(Ordering::Relaxed) {
+            if error.is_none() && cancelled.is_cancelled() {
                 error = Some("Run cancelled".into());
             }
             let mut next = None;
@@ -167,7 +164,12 @@ impl Scheduler {
         Ok((info, model))
     }
 
-    fn run_turn(self: &Arc<Self>, info: &Thread, model: &Model, cancelled: &AtomicBool) -> Result<()> {
+    fn run_turn(
+        self: &Arc<Self>,
+        info: &Thread,
+        model: &Model,
+        cancelled: &crate::CancelToken,
+    ) -> Result<()> {
         let provider = crate::model::HttpModel {
             model: model.clone(),
             key: self.settings.key(model.provider().key_env),
@@ -237,7 +239,7 @@ impl Scheduler {
     }
     pub(super) fn cancel(&self, thread: i64) -> Result<()> {
         if let Some(cancel) = lock(&self.runs).get(&thread) {
-            cancel.store(true, Ordering::Relaxed);
+            cancel.cancel();
         }
         Ok(())
     }

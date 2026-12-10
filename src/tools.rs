@@ -4,15 +4,13 @@ use crate::{
     protocol::{AttachmentImage, ToolCall, ToolImage},
     protocol::{Capability, ClientRequest, ClientResponse, RunCommand},
     store::{SqliteMemory, Store, SQL_DEFAULT_BYTES, SQL_MAX_BYTES, SQL_MIN_BYTES},
+    CancelToken,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
     path::{Component, Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 
 mod fs;
@@ -30,8 +28,8 @@ pub struct Tools<'a> {
     pub memory: &'a mut SqliteMemory,
     pub app: &'a Mutex<Store>,
     pub thread: i64,
-    pub cancelled: &'a AtomicBool,
-    pub clients: &'a ConnectedClients,
+    pub cancelled: &'a CancelToken,
+    pub clients: &'a Arc<ConnectedClients>,
     pub spawn_thread: Option<&'a SpawnThread<'a>>,
 }
 
@@ -43,7 +41,7 @@ pub struct ToolOutput {
 
 impl Tools<'_> {
     pub fn call(&mut self, call: &ToolCall) -> Result<ToolOutput> {
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.cancelled.is_cancelled() {
             bail!("Cancelled");
         }
         let a = &call.arguments;
@@ -130,7 +128,7 @@ impl Tools<'_> {
             timeout_secs: args["timeout_secs"].as_u64().unwrap_or(60).clamp(1, 300),
         };
         if !review(&command)? {
-            if self.cancelled.load(Ordering::Relaxed) {
+            if self.cancelled.is_cancelled() {
                 bail!("Run cancelled");
             }
             let client = self
@@ -145,7 +143,7 @@ impl Tools<'_> {
                 bail!("User denied the command");
             }
         }
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.cancelled.is_cancelled() {
             bail!("Run cancelled");
         }
         let result =

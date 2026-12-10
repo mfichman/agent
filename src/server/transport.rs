@@ -40,6 +40,10 @@ impl Connection {
         Ok(Self(StreamOwned::new(ServerConnection::new(tls)?, tcp)))
     }
 
+    pub(super) fn set_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.0.get_mut().set_read_timeout(Some(timeout))
+    }
+
     pub(super) fn finish(&mut self) -> io::Result<()> {
         self.0.conn.send_close_notify();
         self.0.flush()

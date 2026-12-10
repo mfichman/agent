@@ -1,4 +1,5 @@
 //! Running a reviewed command: scrubbed environment, bounded pipes, deadline.
+use crate::CancelToken;
 use anyhow::{Context, Result};
 use command_group::CommandGroup;
 use serde_json::json;
@@ -6,7 +7,6 @@ use std::{
     io::Read,
     path::Path,
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -48,7 +48,7 @@ pub(super) fn run(
     program: &str,
     args: &[String],
     timeout: u64,
-    cancelled: &AtomicBool,
+    cancelled: &CancelToken,
 ) -> Result<String> {
     let mut command = Command::new(program);
     scrub_child_env(&mut command);
@@ -67,7 +67,7 @@ pub(super) fn run(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if cancelled.load(Ordering::Relaxed) || Instant::now() > deadline {
+        if cancelled.is_cancelled() || Instant::now() > deadline {
             stopped = true;
             child.kill()?;
             break child.wait()?;

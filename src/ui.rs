@@ -49,7 +49,7 @@ use gpui_component::{
 use project_dialog::{ProjectDialog, ProjectDialogEvent};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{mpsc, Arc},
+    sync::Arc,
     time::Duration,
 };
 
@@ -111,14 +111,14 @@ struct Question {
     thread: i64,
     text: String,
     choices: Vec<String>,
-    reply: mpsc::Sender<ClientResponse>,
+    reply: crate::session::QueryReply,
 }
 
 struct RunApproval {
     id: u64,
     thread: i64,
     command: RunCommand,
-    reply: mpsc::Sender<ClientResponse>,
+    reply: crate::session::QueryReply,
 }
 
 fn workbench_capabilities() -> Vec<Capability> {
@@ -484,7 +484,7 @@ impl Workbench {
                 self.status = "Ready".into();
             }
             Event::Sent { thread, text } => {
-                // A short run can finish before the first overview poll sees it working.
+                // A short run can finish before the first pushed overview sees it working.
                 if self.current.as_ref().is_some_and(|view| {
                     view.thread.id == thread
                         && (view.thread.state == ThreadState::Running || view.queued.is_empty())
@@ -557,7 +557,7 @@ impl Workbench {
                     };
                 }
             }
-            Event::Reply(Response::Ok | Response::ClientQueries(_) | Response::Attachment(_)) => {}
+            Event::Reply(Response::Ok | Response::Attachment(_)) => {}
         }
     }
 

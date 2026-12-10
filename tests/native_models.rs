@@ -5,6 +5,7 @@ use ::agent::{
     model::{Api, HttpModel, Model, Rates},
     protocol::Effort,
     store::{SqliteMemory, Store},
+    CancelToken,
 };
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -12,7 +13,7 @@ use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
     net::TcpListener,
-    sync::{atomic::AtomicBool, Mutex},
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -153,9 +154,9 @@ fn native_frontier_apis_complete_a_tool_round_trip_without_paid_requests() -> Re
             &provider,
             &RunLimits { steps: 3, budget_nanousd: 1_000_000_000 },
             RunContext {
-                cancelled: &AtomicBool::new(false),
+                cancelled: &CancelToken::new(),
                 memory: &mut memory,
-                clients: &ConnectedClients::default(),
+                clients: &Arc::new(ConnectedClients::default()),
                 spawn_thread: None,
                 store: &Mutex::new(Store::open(dir.path())?),
             },

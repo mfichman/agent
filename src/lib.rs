@@ -27,3 +27,71 @@ pub mod ui;
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
+
+/// Cancellation for one run, with subscribers notified on `cancel()` instead of
+/// waiters polling a flag. `subscribe` returns a channel that receives `()` (or
+/// closes when this token is dropped) as well as when cancelled.
+#[cfg(feature = "host")]
+pub struct CancelToken {
+    state: std::sync::Mutex<CancelState>,
+}
+
+#[cfg(feature = "host")]
+struct CancelState {
+    cancelled: bool,
+    next: u64,
+    waiters: std::collections::HashMap<u64, std::sync::mpsc::Sender<()>>,
+}
+
+#[cfg(feature = "host")]
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(CancelState {
+                cancelled: false,
+                next: 0,
+                waiters: std::collections::HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        lock(&self.state).cancelled
+    }
+
+    pub fn cancel(&self) {
+        let waiters: Vec<_> = {
+            let mut state = lock(&self.state);
+            state.cancelled = true;
+            state.waiters.drain().map(|(_, sender)| sender).collect()
+        };
+        for waiter in waiters {
+            let _ = waiter.send(());
+        }
+    }
+
+    /// Registers for a cancellation notice; unsubscribe with the returned id when done.
+    pub fn subscribe(&self) -> (u64, std::sync::mpsc::Receiver<()>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut state = lock(&self.state);
+        let id = state.next;
+        state.next += 1;
+        if state.cancelled {
+            let _ = sender.send(());
+        } else {
+            state.waiters.insert(id, sender);
+        }
+        (id, receiver)
+    }
+
+    pub fn unsubscribe(&self, id: u64) {
+        lock(&self.state).waiters.remove(&id);
+    }
+}
+
+#[cfg(feature = "host")]
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
