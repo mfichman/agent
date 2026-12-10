@@ -10,12 +10,13 @@
 //! Subkeys for encryption and authentication are derived from the master key with
 //! domain-separation labels, so the two never share key material.
 //!
-//! The master key lives in `<data dir>/secrets.key` (32 raw random bytes), created with
-//! mode `0600` on Unix where feasible. Anyone who can read both the key file and the
-//! database can open the secrets — this protects against database-only disclosure
-//! (backups, exfiltrated `app.sqlite`, the agent's SQL views), not against a compromised
-//! daemon host. On Windows the key file inherits the data directory's ACL, as with the
-//! rest of the daemon's state.
+//! The master key is supplied by the caller: `Store` keeps it in the `settings`
+//! table of the same database (row `secrets_key`, hex-encoded), so there is no
+//! separate key file to back up or lose. That is a deliberate trade-off — anyone
+//! with a copy of `app.sqlite` can open the sealed values — in exchange for the
+//! database remaining a single self-contained file. (An earlier revision kept the
+//! key in `<data dir>/secrets.key`; `Store::open` migrates such a key into the
+//! database and removes the file.)
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -30,8 +31,8 @@ const NONCE_LEN: usize = 16;
 const TAG_LEN: usize = 32;
 const HEADER_LEN: usize = MAGIC.len() + NONCE_LEN;
 
-/// A master key that can seal/open secrets. Load one with [`SealedBox::load_or_create`]
-/// (backed by the data-directory key file) or construct from raw key bytes.
+/// A master key that can seal/open secrets, constructed from raw key bytes
+/// (in the daemon, the key `Store` loaded from its database).
 #[derive(Clone)]
 pub struct SealedBox {
     master: [u8; 32],
@@ -40,11 +41,6 @@ pub struct SealedBox {
 impl SealedBox {
     pub fn from_key(master: [u8; 32]) -> Self {
         Self { master }
-    }
-
-    /// Load the data directory's key file, creating it (0600 on Unix) on first use.
-    pub fn load_or_create(directory: &Path) -> Result<Self> {
-        Ok(Self::from_key(load_or_create_key(directory)?))
     }
 
     pub fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
@@ -79,49 +75,15 @@ fn read_key(path: &Path) -> Result<[u8; 32]> {
     Ok(key)
 }
 
-/// Load the 32-byte master key from `<directory>/secrets.key`, generating and persisting a
-/// fresh random key (0600 on Unix) if the file does not exist yet. An existing file of the
-/// wrong length is an error rather than being silently overwritten.
-pub fn load_or_create_key(directory: &Path) -> Result<[u8; 32]> {
-    std::fs::create_dir_all(directory)
-        .with_context(|| format!("Creating data directory {}", directory.display()))?;
+/// The legacy `<directory>/secrets.key` master key, if that file still exists.
+/// `Store::open` migrates it into the database (the key itself is no longer
+/// kept in a file) and removes the file. A file of the wrong length is an
+/// error rather than being silently ignored, since sealed values may depend on it.
+pub fn existing_key_file(directory: &Path) -> Result<Option<[u8; 32]>> {
     let path = key_file(directory);
     match std::fs::read(&path) {
-        Ok(_) => {
-            // Tighten permissions where feasible, then validate length.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
-            read_key(&path)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut key = [0u8; 32];
-            getrandom::fill(&mut key)?;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&path) {
-                Ok(mut file) => {
-                    use std::io::Write;
-                    file.write_all(&key).with_context(|| format!("Writing {}", path.display()))?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-                    }
-                    Ok(key)
-                }
-                // Lost a race with another opener: use the winner's key.
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read_key(&path),
-                Err(error) => Err(error).with_context(|| format!("Creating {}", path.display())),
-            }
-        }
+        Ok(_) => Ok(Some(read_key(&path)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
     }
 }
@@ -311,19 +273,16 @@ mod tests {
     }
 
     #[test]
-    fn key_file_is_created_once_and_persists() -> Result<()> {
+    fn legacy_key_file_is_read_only_when_present() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let first = load_or_create_key(dir.path())?;
-        assert!(dir.path().join(KEY_FILE_NAME).exists());
-        assert_eq!(load_or_create_key(dir.path())?, first);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join(KEY_FILE_NAME))?.permissions().mode();
-            assert_eq!(mode & 0o777, 0o600, "key file mode {mode:o}");
-        }
-        // A sealed value survives a reload through the file-backed box.
-        let boxed = SealedBox::load_or_create(dir.path())?;
+        // Nothing is created anymore: the key lives in the database (see Store).
+        assert_eq!(existing_key_file(dir.path())?, None);
+        assert!(!dir.path().join(KEY_FILE_NAME).exists());
+        // A legacy file from the previous revision is still readable for migration.
+        let legacy = key(7);
+        std::fs::write(dir.path().join(KEY_FILE_NAME), legacy)?;
+        assert_eq!(existing_key_file(dir.path())?, Some(legacy));
+        let boxed = SealedBox::from_key(legacy);
         let sealed = boxed.seal_text("persisted")?;
         assert_eq!(boxed.open_text(&sealed)?, "persisted");
         Ok(())

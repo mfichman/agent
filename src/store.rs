@@ -27,8 +27,9 @@ pub const SQL_DEFAULT_BYTES: usize = 8 * 1024;
 pub const SQL_MIN_BYTES: usize = 1024;
 pub const SQL_MAX_BYTES: usize = 32 * 1024;
 
-/// The daemon database plus the master key sealing saved secrets at rest
-/// (`secrets.key` in the data directory). The key never appears in any view.
+/// The daemon database plus the master key sealing saved secrets at rest.
+/// The key itself is stored in the `settings` table of this same database
+/// (row `secrets_key`); it never appears in any public view.
 pub struct Store(pub Connection, [u8; 32]);
 
 /// Upgrades `db` to [`SCHEMA_VERSION`] in one transaction, or does nothing when current.
@@ -155,6 +156,24 @@ fn ensure_column(db: &Connection, table: &str, column: &str, ddl: &str) -> Resul
     Ok(())
 }
 
+/// Hex-encodes the 32-byte secrets master key for its `settings` row.
+fn encode_key_hex(key: &[u8; 32]) -> String {
+    key.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Decodes a [`encode_key_hex`] value back to the 32-byte master key.
+fn decode_key_hex(encoded: &str) -> Result<[u8; 32]> {
+    let mut bytes = Vec::with_capacity(encoded.len() / 2);
+    let mut at = 0;
+    while at < encoded.len() {
+        let pair = encoded.get(at..at + 2).context("Invalid secrets key encoding")?;
+        bytes
+            .push(u8::from_str_radix(pair, 16).map_err(|_| anyhow::anyhow!("Invalid secrets key encoding"))?);
+        at += 2;
+    }
+    bytes.try_into().map_err(|_| anyhow::anyhow!("Stored secrets key must be 32 bytes"))
+}
+
 impl Store {
     pub fn open(directory: &Path) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
@@ -162,8 +181,44 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         migrate(&db)?;
-        let secrets_key = crate::secrets::load_or_create_key(directory)?;
+        let secrets_key = Self::secrets_key(&db, directory)?;
         Ok(Self(db, secrets_key))
+    }
+
+    /// The master key sealing saved secrets, kept in this database's `settings`
+    /// table (hex under `secrets_key`) so `app.sqlite` stays a single file.
+    /// First use generates a random key — or adopts a legacy `secrets.key`
+    /// file's key, deleting the file, so values sealed by the previous
+    /// revision stay readable. A concurrent opener's key wins on conflict.
+    fn secrets_key(db: &Connection, directory: &Path) -> Result<[u8; 32]> {
+        let stored = |db: &Connection| -> Result<Option<[u8; 32]>> {
+            let encoded: Option<String> = db
+                .query_row("SELECT value FROM settings WHERE name='secrets_key'", [], |r| r.get(0))
+                .optional()?;
+            encoded.map(|encoded| decode_key_hex(&encoded)).transpose()
+        };
+        if let Some(key) = stored(db)? {
+            // A leftover legacy file is now redundant; remove it best-effort.
+            let _ = std::fs::remove_file(directory.join(crate::secrets::KEY_FILE_NAME));
+            return Ok(key);
+        }
+        let mut key = [0u8; 32];
+        let legacy = crate::secrets::existing_key_file(directory)?;
+        if let Some(legacy_key) = legacy {
+            key = legacy_key;
+        } else {
+            getrandom::fill(&mut key)?;
+        }
+        db.execute(
+            "INSERT INTO settings(name,value) VALUES ('secrets_key',?1) ON CONFLICT(name) DO NOTHING",
+            [encode_key_hex(&key)],
+        )?;
+        // Re-read: a concurrent opener may have inserted its own key first.
+        let key = stored(db)?.context("Secrets key vanished while opening the store")?;
+        if legacy.is_some() {
+            let _ = std::fs::remove_file(directory.join(crate::secrets::KEY_FILE_NAME));
+        }
+        Ok(key)
     }
 
     /// Seals bytes for storage (device PSKs). The paired device row format is
@@ -1216,6 +1271,46 @@ mod tests {
         assert_eq!(store.threads()?.len(), 2);
         let version: i64 = store.0.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(version, SCHEMA_VERSION);
+        Ok(())
+    }
+
+    #[test]
+    fn secrets_key_lives_in_the_database_and_legacy_key_files_are_migrated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Fresh databases get a DB-held key; no key file is created.
+        {
+            let store = Store::open(dir.path())?;
+            store.set_api_key("EXAMPLE_API_KEY", "sk-dGood")?;
+            let raw: String =
+                store
+                    .0
+                    .query_row("SELECT value FROM api_keys WHERE env='EXAMPLE_API_KEY'", [], |r| r.get(0))?;
+            assert!(raw.starts_with(crate::secrets::SEALED_TEXT_PREFIX), "key stored sealed: {raw}");
+            let settings_key: String =
+                store.0.query_row("SELECT value FROM settings WHERE name='secrets_key'", [], |r| r.get(0))?;
+            assert_eq!(settings_key.len(), 64, "master key is hex in settings");
+        }
+        assert!(!dir.path().join(crate::secrets::KEY_FILE_NAME).exists());
+        // The same key comes back on reopen, so saved keys survive restarts.
+        let store = Store::open(dir.path())?;
+        assert_eq!(store.api_keys()?["EXAMPLE_API_KEY"], "sk-dGood");
+        drop(store);
+
+        // A legacy secrets.key from the previous revision is adopted into the DB
+        // (values it sealed stay readable) and the file is removed.
+        let legacy_dir = tempfile::tempdir()?;
+        let legacy_key = [7u8; 32];
+        std::fs::write(legacy_dir.path().join(crate::secrets::KEY_FILE_NAME), legacy_key)?;
+        let sealed = crate::secrets::seal_text(&legacy_key, "sk-lGood")?;
+        {
+            let db = Connection::open(legacy_dir.path().join("app.sqlite"))?;
+            db.execute_batch("PRAGMA journal_mode=WAL;")?;
+            migrate(&db)?;
+            db.execute("INSERT INTO api_keys(env,value) VALUES ('LEGACY_API_KEY',?1)", [sealed.clone()])?;
+        }
+        let store = Store::open(legacy_dir.path())?;
+        assert_eq!(store.api_keys()?["LEGACY_API_KEY"], "sk-lGood");
+        assert!(!legacy_dir.path().join(crate::secrets::KEY_FILE_NAME).exists());
         Ok(())
     }
 

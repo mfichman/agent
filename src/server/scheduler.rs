@@ -141,6 +141,18 @@ impl Server {
         lock(&self.store)
     }
 
+    /// Spawns a thread and returns only its ID (the worktree-reporting form
+    /// below is what production paths call; tests use this simpler shape).
+    #[cfg(test)]
+    pub(crate) fn spawn_thread(
+        self: &Arc<Self>,
+        parent: i64,
+        title: &str,
+        task: Option<&str>,
+    ) -> Result<i64> {
+        Ok(self.spawn_thread_with_worktree(parent, title, task)?.0)
+    }
+
     /// Spawns a thread, reporting the isolated worktree when one was
     /// created for a started child. Without one the child shares the project directory.
     pub(crate) fn spawn_thread_with_worktree(
