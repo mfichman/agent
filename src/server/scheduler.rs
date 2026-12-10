@@ -168,7 +168,7 @@ impl Scheduler {
             model: model.clone(),
             key: self.settings.key(model.provider().key_env),
             max_output: self.config.max_output_tokens,
-            effort: info.effort.clone(),
+            effort: info.effort,
             cache_key: format!("thread-{}", info.id),
             tools: crate::tools::schema::definitions().into(),
         };
@@ -192,7 +192,7 @@ impl Scheduler {
             RunContext {
                 cancelled,
                 memory: &mut memory,
-                clients: &*self.clients,
+                clients: &self.clients,
                 spawn_thread: Some(&spawn_thread),
                 store: &self.store,
             },
