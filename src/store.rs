@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS usage (
     tokens TEXT NOT NULL, rates TEXT NOT NULL, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE INDEX IF NOT EXISTS usage_thread ON usage(thread);
 CREATE TABLE IF NOT EXISTS paired_devices (name TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, psk BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS approved_commands (normalized TEXT PRIMARY KEY, pattern TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS approved_commands_pattern ON approved_commands(pattern);
 CREATE TABLE IF NOT EXISTS model_catalog (name TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS api_keys (env TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS thread_inbox (
@@ -536,6 +538,26 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the user previously approved this command, exactly (after normalization) or
+    /// with the same quote-stripped pattern; see `normalized_command`.
+    pub fn is_command_approved(&self, command: &RunCommand) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM approved_commands WHERE normalized=?1 OR pattern=?2)",
+            params![normalized_command(command, false), normalized_command(command, true)],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Remember a command the user just approved, so it need not prompt again. Denials are
+    /// never recorded (callers only record after an approval).
+    pub fn record_command_approval(&self, command: &RunCommand) -> Result<()> {
+        self.0.execute(
+            "INSERT OR IGNORE INTO approved_commands(normalized,pattern) VALUES (?1,?2)",
+            params![normalized_command(command, false), normalized_command(command, true)],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn last_input_tokens(&self, thread: i64, model: &str) -> Result<Option<u64>> {
         Ok(self.0.query_row(
             "SELECT json_extract(tokens,'$.input') FROM usage WHERE thread=?1 AND model=?2 ORDER BY id DESC LIMIT 1",
@@ -644,6 +666,60 @@ impl Store {
 pub(crate) fn key_matches(key: &[u8], given: &str) -> bool {
     let key = BASE64.encode(key);
     key.len() == given.len() && key.bytes().zip(given.bytes()).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
+/// v1 command identity for learned approvals: directory, program, and args (not
+/// `timeout_secs`, which does not change what runs), JSON-encoded to keep field
+/// boundaries. Whitespace is trimmed and collapsed in each field. With `strip_quoted`,
+/// the contents of single/double-quoted spans are dropped (the quote marks remain, so
+/// `'x'` and `"x"` do not match, and an escaped quote does not end a span); the
+/// directory is never quote-stripped. This is intentionally permissive: a whole shell
+/// script passed as one quoted argument collapses to its outer pattern.
+fn normalized_command(command: &RunCommand, strip_quoted: bool) -> String {
+    let part = |text: &str, strip: bool| -> String {
+        let stripped;
+        let text = if strip {
+            stripped = strip_quoted_contents(text);
+            &stripped
+        } else {
+            text
+        };
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let args: Vec<String> = command.args.iter().map(|arg| part(arg, strip_quoted)).collect();
+    serde_json::json!([part(&command.directory, false), part(&command.program, strip_quoted), args])
+        .to_string()
+}
+
+/// Drops the contents of single/double-quoted spans, keeping the quote marks. A
+/// backslash escapes the next character (it cannot end a span). An unterminated
+/// quote strips the rest of the string.
+fn strip_quoted_contents(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in text.chars() {
+        if escaped {
+            escaped = false;
+            if quote.is_none() {
+                out.push(c);
+            }
+        } else if c == '\\' {
+            escaped = true;
+            if quote.is_none() {
+                out.push(c);
+            }
+        } else if quote == Some(c) {
+            quote = None;
+            out.push(c);
+        } else if quote.is_none() {
+            out.push(c);
+            if c == '\'' || c == '"' {
+                quote = Some(c);
+            }
+        }
+    }
+    out
 }
 
 /// The thread's project, or an error if there is no such thread.

@@ -332,3 +332,136 @@ fn process_output_and_cancellation_are_bounded() -> Result<()> {
     assert!(start.elapsed() < Duration::from_secs(10));
     Ok(())
 }
+
+#[test]
+fn learned_approvals_skip_prompts_and_denials_are_not_learned() -> Result<()> {
+    use crate::protocol::{ClientInfo, ClientReply};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // (program, args) writing `word` to a marker file named by the quoted `file`.
+    let marker = |file: &str, word: &str| -> (&'static str, Vec<String>) {
+        if cfg!(windows) {
+            (
+                "powershell",
+                vec!["-NoProfile".into(), "-Command".into(), format!("Set-Content '{file}' {word}")],
+            )
+        } else {
+            ("sh", vec!["-c".into(), format!("printf {word} > '{file}'")])
+        }
+    };
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let store = crate::store::Store::open(&root)?;
+    store.create_project("project", root.to_str().unwrap())?;
+    let thread = store.create_thread(1, "task", "test")?;
+    let store = std::sync::Mutex::new(store);
+    let mut memory = SqliteMemory::open(&root.join("memory.sqlite"))?;
+    let cancelled = AtomicBool::new(false);
+    let clients = crate::connected_clients::ConnectedClients::default();
+    let tools = Tools {
+        root: &root,
+        memory: &mut memory,
+        app: &store,
+        thread,
+        cancelled: &cancelled,
+        clients: &clients,
+        spawn_thread: None,
+    };
+    let info = ClientInfo {
+        id: "workbench".into(),
+        name: "Workbench".into(),
+        platform: "test".into(),
+        capabilities: vec![Capability::ApproveRun],
+    };
+    clients.poll(info.clone(), vec![])?;
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| -> Result<()> {
+        let (prompts_in_thread, stop_in_thread, info_in_thread) =
+            (Arc::clone(&prompts), Arc::clone(&stop), info.clone());
+        let clients = &clients;
+        let responder = scope.spawn(move || {
+            while !stop_in_thread.load(Ordering::Relaxed) {
+                if let Ok(queries) = clients.poll(info_in_thread.clone(), vec![]) {
+                    let mut replies = Vec::new();
+                    for query in queries {
+                        if let ClientRequest::ApproveRun { command, .. } = &query.request {
+                            let text = command.args.join(" ");
+                            prompts_in_thread.lock().unwrap().push(text.clone());
+                            let approved = !text.contains("denied");
+                            replies.push(ClientReply {
+                                id: query.id,
+                                response: ClientResponse::RunApproval { approved },
+                            });
+                        }
+                    }
+                    if !replies.is_empty() {
+                        let _ = clients.poll(info_in_thread.clone(), replies);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let outcome = (|| -> Result<()> {
+            let prompt_count = |prompts: &Arc<std::sync::Mutex<Vec<String>>>| prompts.lock().unwrap().len();
+            let run = |program: &str, args: Vec<String>| -> Result<()> {
+                tools.call_run(
+                    &ToolCall {
+                        id: "run".into(),
+                        name: "run".into(),
+                        arguments: json!({"program": program, "args": args, "timeout_secs": 5}),
+                    },
+                    |_| Ok(false),
+                )?;
+                Ok(())
+            };
+            // A fresh approval prompts once, runs, and is learned.
+            let (program, args) = marker("approved", "ok");
+            run(program, args)?;
+            assert_eq!(prompt_count(&prompts), 1);
+            assert!(root.join("approved").is_file());
+            // (a) The same command (extra whitespace) runs without prompting.
+            let (program, mut args) = marker("approved", "ok");
+            let last = args.last_mut().unwrap();
+            *last = if cfg!(windows) {
+                "Set-Content   'approved'   ok".into()
+            } else {
+                "printf ok  >  'approved'".into()
+            };
+            run(program, args)?;
+            assert_eq!(prompt_count(&prompts), 1);
+            // (b) Differing only inside quotes also runs without prompting.
+            let (program, args) = marker("similar", "ok");
+            run(program, args)?;
+            assert_eq!(prompt_count(&prompts), 1);
+            assert!(root.join("similar").is_file());
+            // (c) A command differing outside quotes still prompts (and is approved).
+            let (program, args) = marker("fresh", "different");
+            run(program, args)?;
+            assert_eq!(prompt_count(&prompts), 2);
+            assert!(root.join("fresh").is_file());
+            // (d) A denial is not learned: it prompts again on retry and never runs.
+            let (program, args) = marker("denied", "forbidden");
+            let denied = RunCommand {
+                directory: root.to_str().unwrap().into(),
+                program: program.into(),
+                args: args.clone(),
+                timeout_secs: 5,
+            };
+            assert!(run(program, args).is_err());
+            assert_eq!(prompt_count(&prompts), 3);
+            assert!(!root.join("denied").exists());
+            assert!(!store.lock().unwrap().is_command_approved(&denied)?);
+            assert!(run(&denied.program, denied.args.clone()).is_err());
+            assert_eq!(prompt_count(&prompts), 4);
+            assert!(!root.join("denied").exists());
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        responder.join().unwrap();
+        outcome
+    })?;
+    Ok(())
+}

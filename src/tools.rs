@@ -129,7 +129,9 @@ impl Tools<'_> {
             args: strings(args, "args")?,
             timeout_secs: args["timeout_secs"].as_u64().unwrap_or(60).clamp(1, 300),
         };
-        if !review(&command)? {
+        // The model review runs first (its SAFE path needs no prompt and learns nothing);
+        // a command the user previously approved then skips the prompt below.
+        if !review(&command)? && !lock(self.app).is_command_approved(&command)? {
             if self.cancelled.load(Ordering::Relaxed) {
                 bail!("Run cancelled");
             }
@@ -144,6 +146,7 @@ impl Tools<'_> {
             if !matches!(response, ClientResponse::RunApproval { approved: true }) {
                 bail!("User denied the command");
             }
+            lock(self.app).record_command_approval(&command)?;
         }
         if self.cancelled.load(Ordering::Relaxed) {
             bail!("Run cancelled");

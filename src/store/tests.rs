@@ -459,3 +459,59 @@ fn only_the_exact_key_matches() -> Result<()> {
     assert!(!key_matches(&key, ""));
     Ok(())
 }
+#[test]
+fn approved_commands_match_after_normalization_and_survive_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let command = |directory: &str, program: &str, args: &[&str], timeout_secs: u64| RunCommand {
+        directory: directory.into(),
+        program: program.into(),
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        timeout_secs,
+    };
+    let approved =
+        command("  /work/project ", " powershell ", &["-Command", "  Set-Content   'first'  ok "], 60);
+    {
+        let store = Store::open(dir.path())?;
+        assert!(!store.is_command_approved(&approved)?);
+        store.record_command_approval(&approved)?;
+        store.record_command_approval(&approved)?;
+        // Exact after trim/collapse; timeout is not part of command identity.
+        assert!(store.is_command_approved(&command(
+            "/work/project",
+            "powershell",
+            &["-Command", "Set-Content 'first' ok"],
+            300
+        ))?);
+        // Differing only inside single quotes.
+        assert!(store.is_command_approved(&command(
+            "/work/project",
+            "powershell",
+            &["-Command", "Set-Content 'second' ok"],
+            5
+        ))?);
+        // Differing only inside double quotes.
+        let double_quoted = command("/work/project", "sh", &["-c", "printf \"hi there\" > out"], 5);
+        store.record_command_approval(&double_quoted)?;
+        assert!(store.is_command_approved(&command(
+            "/work/project",
+            "sh",
+            &["-c", "printf \"bye\" > out"],
+            5
+        ))?);
+        // Differences outside quotes, in program/directory, extra args, or quote marks do not match.
+        for different in [
+            command("/work/project", "powershell", &["-Command", "Set-Content 'first' nope"], 5),
+            command("/work/project", "pwsh", &["-Command", "Set-Content 'first' ok"], 5),
+            command("/work/other", "powershell", &["-Command", "Set-Content 'first' ok"], 5),
+            command("/work/project", "powershell", &["-Command", "Set-Content 'first' ok", "--extra"], 5),
+            command("/work/project", "powershell", &["-Command", "Set-Content \"first\" ok"], 5),
+        ] {
+            assert!(!store.is_command_approved(&different)?, "{} {:?}", different.program, different.args);
+        }
+        // Learned commands are daemon-internal: no app_sql view exposes them.
+        assert!(store.query("SELECT * FROM approved_commands", SQL_DEFAULT_BYTES).is_err());
+    }
+    let store = Store::open(dir.path())?;
+    assert!(store.is_command_approved(&approved)?);
+    Ok(())
+}

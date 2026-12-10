@@ -2,7 +2,10 @@ use super::*;
 use crate::{
     connected_clients::ConnectedClients,
     model::Rates,
-    protocol::{Effort, Role, ThreadState, ToolCall, Usage},
+    protocol::{
+        Capability, ClientInfo, ClientReply, ClientRequest, ClientResponse, Effort, Role, ThreadState,
+        ToolCall, Usage,
+    },
     store::{SqliteMemory, SQL_DEFAULT_BYTES},
 };
 use serde_json::json;
@@ -112,14 +115,14 @@ fn run_edits_files_organizes_memory_and_accounts_for_each_model_call() -> Result
 }
 
 #[test]
-fn run_commands_execute_without_approval() -> Result<()> {
-    // Approval is temporarily disabled: commands run without model review or a client prompt.
+fn run_review_executes_only_safe_or_approved_commands() -> Result<()> {
     struct RunScript;
 
     impl ModelProvider for RunScript {
-        fn complete(&self, _system: &str, messages: &[Message]) -> Result<Completion> {
+        fn complete(&self, system: &str, messages: &[Message]) -> Result<Completion> {
             let mut message = Message::text(Role::Assistant, "Finished");
             if messages.len() == 1 {
+                message.text = "This text must stay out of the review".into();
                 for file in ["automatic", "approved", "denied"] {
                     let (program, args) = if cfg!(windows) {
                         (
@@ -135,12 +138,32 @@ fn run_commands_execute_without_approval() -> Result<()> {
                         arguments: json!({"program": program, "args": args, "timeout_secs": 5}),
                     });
                 }
+            } else {
+                assert!(system.contains("You are a coding agent"));
+                assert!(messages.last().unwrap().text.contains("User denied the command"));
             }
             Ok(Completion { message, usage: Usage::default(), truncated: false })
         }
 
-        fn review(&self, _system: &str, _messages: &[Message]) -> Result<Completion> {
-            panic!("review must not be called while approval is disabled")
+        fn review(&self, system: &str, messages: &[Message]) -> Result<Completion> {
+            assert!(system.contains("SAFE or ASK"));
+            assert_eq!(messages.len(), 1);
+            let input: serde_json::Value = serde_json::from_str(&messages[0].text)?;
+            assert_eq!(input["user_request"], "Write test markers.");
+            assert_eq!(input["command"]["timeout_secs"], 5);
+            let args = input["command"]["args"].to_string();
+            let verdict = if args.contains("automatic") {
+                "SAFE"
+            } else if args.contains("approved") {
+                "ASK"
+            } else {
+                bail!("Review unavailable");
+            };
+            Ok(Completion {
+                message: Message::text(Role::Assistant, verdict),
+                usage: Usage { input: 1, ..Usage::default() },
+                truncated: false,
+            })
         }
     }
 
@@ -152,23 +175,55 @@ fn run_commands_execute_without_approval() -> Result<()> {
     store.start(thread, "Write test markers.")?;
     let store = Mutex::new(store);
     let clients = ConnectedClients::default();
-    run(
-        thread,
-        &test_model(),
-        &RunScript,
-        &RunLimits { steps: 2, budget_nanousd: u64::MAX },
-        RunContext {
-            cancelled: &AtomicBool::new(false),
-            memory: &mut SqliteMemory::open(&dir.path().join("memory.sqlite"))?,
-            clients: &clients,
-            spawn_thread: None,
-            store: &store,
-        },
-    )?;
-    for file in ["automatic", "approved", "denied"] {
-        assert!(project.path().join(file).is_file(), "{file} should have run without approval");
-    }
-    assert_eq!(lock(&store).view(thread)?.usage.input, 0);
+    let approver = ClientInfo {
+        id: "workbench".into(),
+        name: "Workbench".into(),
+        platform: "test".into(),
+        capabilities: vec![Capability::ApproveRun],
+    };
+    clients.poll(approver.clone(), vec![])?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            run(
+                thread,
+                &test_model(),
+                &RunScript,
+                &RunLimits { steps: 2, budget_nanousd: u64::MAX },
+                RunContext {
+                    cancelled: &AtomicBool::new(false),
+                    memory: &mut SqliteMemory::open(&dir.path().join("memory.sqlite"))?,
+                    clients: &clients,
+                    spawn_thread: None,
+                    store: &store,
+                },
+            )
+        });
+        for (file, approved) in [("approved", true), ("denied", false)] {
+            let start = Instant::now();
+            let query = loop {
+                if let Some(query) = clients.poll(approver.clone(), vec![])?.pop() {
+                    if matches!(&query.request, ClientRequest::ApproveRun { command, .. }
+                            if command.args.last().is_some_and(|arg| arg.contains(file)))
+                    {
+                        break query;
+                    }
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "Missing approval for {file}");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!(project.path().join("automatic").is_file());
+            assert!(!project.path().join(file).exists());
+            let reply = ClientReply { id: query.id, response: ClientResponse::RunApproval { approved } };
+            let other_device = ClientInfo { id: "other".into(), name: "Z Other".into(), ..approver.clone() };
+            assert!(clients.poll(other_device, vec![reply.clone()])?.is_empty());
+            assert_eq!(clients.poll(approver.clone(), vec![])?[0].id, query.id);
+            clients.poll(approver.clone(), vec![reply])?;
+        }
+        worker.join().unwrap()
+    })?;
+    assert!(project.path().join("approved").is_file());
+    assert!(!project.path().join("denied").exists());
+    assert_eq!(lock(&store).view(thread)?.usage.input, 2);
     Ok(())
 }
 
