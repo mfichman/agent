@@ -4,8 +4,9 @@ use crate::{
     connected_clients::ConnectedClients,
     lock,
     model::{Completion, Model, ModelProvider, ProviderError},
-    protocol::{Message, RunCommand},
+    protocol::{Message, Role, RunCommand},
     store::{SqliteMemory, Store},
+
     tools::{SpawnThread, Tools},
 };
 use anyhow::{bail, Result};
@@ -68,6 +69,7 @@ impl Caller<'_> {
     /// Restore the model review (and remove this) to re-enable prompts.
     fn review_run(&mut self, _request: Option<&str>, _command: &RunCommand) -> Result<bool> {
         Ok(true)
+
     }
 
     /// Calls the model, retrying rate limits and server errors twice.
@@ -132,7 +134,7 @@ pub fn run(
         let project = store.project(info.project)?;
         let messages = store.messages(thread)?;
         // A delegated first turn starts with an inbox handoff.
-        let user_request = messages.last().filter(|m| m.role == "user").map(|m| m.text.clone());
+        let user_request = messages.last().filter(|m| m.role == Role::User).map(|m| m.text.clone());
         let spawn_thread = spawn_thread.filter(|_| user_request.is_some());
         let last_input = store.last_input_tokens(thread, &model.name)?;
         let messages = compaction::history(&store, thread, messages, model.context_budget(), last_input)?;
@@ -207,7 +209,7 @@ pub fn run(
             };
             let (mut reply, attachment) = match result {
                 Ok(output) => {
-                    let mut reply = Message::text("tool", output.text);
+                    let mut reply = Message::text(Role::Tool, output.text);
                     reply.image = output.image;
                     if reply.image.is_some() {
                         // Keep at most four images in model requests.
@@ -219,7 +221,7 @@ pub fn run(
                     }
                     (reply, output.attachment)
                 }
-                Err(error) => (Message::text("tool", format!("Error: {error:#}")), None),
+                Err(error) => (Message::text(Role::Tool, format!("Error: {error:#}")), None),
             };
             reply.call_id = Some(call.id.clone());
             if let Some((image, label)) = attachment {

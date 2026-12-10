@@ -6,7 +6,7 @@ fn info(id: &str) -> ClientInfo {
         id: id.into(),
         name: id.into(),
         platform: "test".into(),
-        capabilities: vec!["state".into(), "ask".into()],
+        capabilities: vec![Capability::State, Capability::Ask],
     }
 }
 
@@ -64,7 +64,7 @@ fn cancellation_and_disconnect_remove_pending_requests() -> Result<()> {
 fn capabilities_and_response_types_are_checked() -> Result<()> {
     let clients = ConnectedClients::default();
     let mut state_only = info("a");
-    state_only.capabilities = vec!["state".into()];
+    state_only.capabilities = vec![Capability::State];
     clients.poll(state_only.clone(), vec![])?;
     let ask = ClientRequest::Ask { thread: 1, question: "?".into(), choices: vec![] };
     assert!(clients.query("a", ask, &AtomicBool::new(false)).is_err());

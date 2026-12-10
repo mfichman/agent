@@ -63,13 +63,13 @@ fn chats_offer_cached_models_whose_provider_has_a_key() -> Result<()> {
     let server = Server::new(dir.path().into(), Config::load(dir.path())?)?;
     let Response::Overview(overview) = server.handle(Request::List)? else { bail!("Expected overview") };
     assert_eq!(overview.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["mistral/test"]);
-    assert!(overview.providers.iter().any(|p| p.name == "Mistral" && p.source == "saved"));
+    assert!(overview.providers.iter().any(|p| p.name == "Mistral" && p.source == ProviderSource::Saved));
     assert!(server.handle(Request::SetKey { key_env: "NOT_A_PROVIDER".into(), key: "x".into() }).is_err());
 
     let mut store = Store::open(dir.path())?;
     store.create_project("test", project.path().to_str().unwrap())?;
     let id = store.create_thread(1, "task", "mistral/test")?;
-    store.append(id, &Message::text("user", "Keep this history"))?;
+    store.append(id, &Message::text(Role::User, "Keep this history"))?;
     assert!(server.handle(Request::SetModel { thread: id, model: "missing".into() }).is_err());
     assert!(server.handle(Request::SetModel { thread: id, model: "zai/test".into() }).is_err());
     let Response::Thread(view) =
@@ -78,18 +78,18 @@ fn chats_offer_cached_models_whose_provider_has_a_key() -> Result<()> {
         bail!("Expected thread");
     };
     assert_eq!(view.messages[0].text, "Keep this history");
-    let Response::Thread(view) = server.handle(Request::SetEffort { thread: id, effort: "low".into() })?
+    let Response::Thread(view) = server.handle(Request::SetEffort { thread: id, effort: Effort::Low })?
     else {
         bail!("Expected thread");
     };
-    assert_eq!(view.thread.effort, "low");
-    assert_eq!(store.thread(store.create_thread(1, "new", "mistral/test")?)?.effort, DEFAULT_EFFORT);
+    assert_eq!(view.thread.effort, Effort::Low);
+    assert_eq!(store.thread(store.create_thread(1, "new", "mistral/test")?)?.effort, Effort::default());
     for effort in ["extreme", "xhigh", ""] {
-        assert!(server.handle(Request::SetEffort { thread: id, effort: effort.into() }).is_err());
+        assert!(Effort::parse(effort).is_none());
     }
     store.start(id, "Work")?;
     assert!(server.handle(Request::SetModel { thread: id, model: "mistral/test".into() }).is_err());
-    assert!(server.handle(Request::SetEffort { thread: id, effort: "high".into() }).is_err());
+    assert!(server.handle(Request::SetEffort { thread: id, effort: Effort::High }).is_err());
     store.finish(id, None)?;
     store.record_usage(
         id,
@@ -126,7 +126,7 @@ fn spawning_respects_cancellation_and_capacity_without_leaving_partial_threads()
     assert_eq!(error.to_string(), "At most four runs may execute at once");
     assert_eq!(store.threads()?.len(), 4);
     let (idle, _) = server.spawn_thread(parent, "idle", None)?;
-    assert_eq!(store.thread(idle)?.state, "idle");
+    assert_eq!(store.thread(idle)?.state, ThreadState::Idle);
     server.handle(Request::Cancel { thread: parent })?;
     assert_eq!(
         server.spawn_thread(parent, "cancelled", None).unwrap_err().to_string(),
@@ -148,7 +148,7 @@ fn restart_recovers_running_threads_without_starting_their_queue() -> Result<()>
     let server = Server::new(dir.path().into(), Config::load(dir.path())?)?;
     assert!(lock(&server.runs).is_empty());
     let view = store.view(thread)?;
-    assert_eq!(view.thread.state, "stopped");
+    assert_eq!(view.thread.state, ThreadState::Stopped);
     assert_eq!(view.messages.len(), 2);
     assert!(view.messages[1].text.contains("Daemon restarted"));
     assert_eq!(view.queued.len(), 1);

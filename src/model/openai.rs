@@ -1,6 +1,6 @@
 //! OpenAI-compatible Chat Completions.
 use super::{arguments, content_text, ApiFormat, Completion};
-use crate::protocol::{Message, ToolCall, Usage};
+use crate::protocol::{Message, Role, ToolCall, Usage};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
@@ -13,14 +13,14 @@ impl ApiFormat for Format {
         // so parallel tool calls keep their required order.
         let mut images = Vec::new();
         for m in messages {
-            if m.role != "tool" && !images.is_empty() {
+            if m.role != Role::Tool && !images.is_empty() {
                 history.push(json!({"role":"user","content":std::mem::take(&mut images)}));
             }
             if let Some(native) = &m.native {
                 history.push(native.clone());
                 continue;
             }
-            let role = if m.role == "thread" { "user" } else { &m.role };
+            let role = if m.role == Role::Thread { "user" } else { m.role.as_str() };
             let mut value = json!({"role":role,"content":m.text});
             if let Some(id) = &m.call_id {
                 value["tool_call_id"] = json!(id);
@@ -51,7 +51,7 @@ impl ApiFormat for Format {
         if !native.is_object() {
             bail!("Provider response has no assistant message");
         }
-        let mut message = Message::text("assistant", content_text(&native["content"]));
+        let mut message = Message::text(Role::Assistant, content_text(&native["content"]));
         message.native = Some(native.clone());
         // DeepSeek, Kimi and others return their reasoning as plain text here.
         message.thinking = native["reasoning_content"].as_str().unwrap_or("").trim().into();

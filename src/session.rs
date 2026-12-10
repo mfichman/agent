@@ -48,7 +48,7 @@ pub(crate) struct ClientPoller {
 }
 
 impl ClientPoller {
-    pub(crate) fn request(&mut self, platform: &str, capabilities: &[String]) -> Request {
+    pub(crate) fn request(&mut self, platform: &str, capabilities: &[Capability]) -> Request {
         self.replies.extend(
             self.pending.iter().filter_map(|(&id, reply)| {
                 reply.try_recv().ok().map(|response| ClientReply { id, response })
@@ -83,7 +83,7 @@ impl ClientPoller {
 
 pub fn spawn(
     connect: impl Fn(&str) -> Result<Box<dyn Agent>> + Send + 'static,
-    capabilities: Vec<String>,
+    capabilities: Vec<Capability>,
     notify: impl Fn(Incoming) + Send + 'static,
 ) -> Sender<Action> {
     let (sender, receiver) = mpsc::channel();

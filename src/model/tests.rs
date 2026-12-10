@@ -21,29 +21,29 @@ fn provider(api: Api) -> HttpModel {
         },
         key: None,
         max_output: 100,
-        effort: String::new(),
+        effort: Effort::default(),
         cache_key: "thread-1".into(),
     }
 }
 
 #[test]
 fn thinking_levels_become_each_providers_own_reasoning_with_summaries() {
-    let ask = |api: Api, effort: &str| {
+    let ask = |api: Api, effort: Effort| {
         let mut model = provider(api);
-        model.effort = effort.into();
-        model.body("system", &[Message::text("user", "hi")])
+        model.effort = effort;
+        model.body("system", &[Message::text(Role::User, "hi")])
     };
-    let claude = ask(Api::Anthropic, "max");
+    let claude = ask(Api::Anthropic, Effort::Max);
     assert_eq!(claude["thinking"], json!({"type":"adaptive","display":"summarized"}));
     assert_eq!(claude["output_config"]["effort"], "max");
-    assert_eq!(ask(Api::Responses, "max")["reasoning"], json!({"effort":"xhigh","summary":"auto"}));
-    assert_eq!(ask(Api::Responses, "low")["reasoning"]["effort"], "low");
-    assert_eq!(ask(Api::Gemini, "max")["generation_config"]["thinking_level"], "high");
+    assert_eq!(ask(Api::Responses, Effort::Max)["reasoning"], json!({"effort":"xhigh","summary":"auto"}));
+    assert_eq!(ask(Api::Responses, Effort::Low)["reasoning"]["effort"], "low");
+    assert_eq!(ask(Api::Gemini, Effort::Max)["generation_config"]["thinking_level"], "high");
     // Chat-completion servers take no reasoning setting.
-    assert_eq!(ask(Api::Openai, "high")["reasoning_effort"], Value::Null);
+    assert_eq!(ask(Api::Openai, Effort::High)["reasoning_effort"], Value::Null);
     let mut old = provider(Api::Anthropic).model;
     old.model = "claude-haiku-4-5".into();
-    assert_eq!(old.native_level("high"), None);
+    assert_eq!(old.native_level(Effort::High), None);
 }
 
 #[test]
@@ -64,10 +64,10 @@ fn chat_completions_and_anthropic_attach_pixels_without_interrupting_tool_replie
     let native_calls: Vec<_> =
         calls.iter().map(|(id, name)| json!({"type":"tool_use","id":id,"name":name,"input":{}})).collect();
     let claude_call = claude.decode(json!({"content":native_calls,"usage":{}}))?.message;
-    let mut pic = Message::text("tool", "Image a.png");
+    let mut pic = Message::text(Role::Tool, "Image a.png");
     pic.call_id = Some("pic".into());
     pic.image = Some(crate::protocol::ToolImage { mime_type: "image/png", base64: "cGl4ZWxz".into() });
-    let mut text = Message::text("tool", "Found source");
+    let mut text = Message::text(Role::Tool, "Found source");
     text.call_id = Some("txt".into());
 
     let history = [chat_call, pic.clone(), text.clone()];
@@ -100,9 +100,9 @@ fn requests_mark_what_to_cache_and_each_starts_with_the_one_before() -> Result<(
                 {"type":"tool_use","id":"a","name":"search","input":{}}],
                 "stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}))?
         .message;
-    let mut result = Message::text("tool", "found");
+    let mut result = Message::text(Role::Tool, "found");
     result.call_id = Some("a".into());
-    let first = vec![Message::text("user", "go")];
+    let first = vec![Message::text(Role::User, "go")];
     let second = [first.clone(), vec![call, result]].concat();
     let strip = |mut body: Value| {
         for message in body["messages"].as_array_mut().unwrap() {
@@ -125,7 +125,7 @@ fn requests_mark_what_to_cache_and_each_starts_with_the_one_before() -> Result<(
     let reply = claude.decode(json!({"content":[{"type":"text","text":"Done."},
             {"type":"thinking","thinking":"ok","signature":"sig"}],
             "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}))?;
-    let body = claude.body("system", &[Message::text("user", "go"), reply.message]);
+    let body = claude.body("system", &[Message::text(Role::User, "go"), reply.message]);
     assert_eq!(body["messages"][1]["content"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(body["messages"][1]["content"][1]["cache_control"], Value::Null);
     // Only OpenAI gets the thread's cache key.
@@ -144,7 +144,7 @@ fn reasoning_summaries_are_kept_and_replayed_as_notes_only_to_other_models() -> 
             {"type":"text","text":"Checking."}
         ],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}))?;
     assert_eq!(reply.message.thinking, "Check the schema first.");
-    let history = [Message::text("user", "go"), reply.message];
+    let history = [Message::text(Role::User, "go"), reply.message];
     // The same model gets its reasoning back as is, signature and all.
     let same = claude.body("system", &history);
     assert_eq!(same["messages"][1]["content"][0]["signature"], "sig");
@@ -175,7 +175,7 @@ Then B."
 #[test]
 fn saved_standalone_thoughts_replay_as_the_models_own_words() {
     let body = provider(Api::Responses)
-        .body("system", &[Message::text("user", "hi"), Message::text("thought", "plan")]);
+        .body("system", &[Message::text(Role::User, "hi"), Message::text(Role::Thought, "plan")]);
     assert_eq!(body["input"][2], json!({"role":"assistant","content":"plan"}));
     assert_eq!(body["input"][3]["content"], AFTER_THOUGHT);
 }
@@ -188,7 +188,7 @@ fn responses_and_gemini_keep_native_tool_continuations_and_meter_thinking() -> R
             {"type":"function_call","id":"fc","call_id":"call","name":"memory_sql","arguments":"{\"statements\":[\"SELECT 1\"]}"}
         ],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":800,"cache_write_tokens":100},"output_tokens":50,"output_tokens_details":{"reasoning_tokens":20}}}))?;
     assert_eq!(result.usage.cost_nanousd, 1_030_000);
-    let mut reply = Message::text("tool", "one");
+    let mut reply = Message::text(Role::Tool, "one");
     reply.call_id = Some("call".into());
     let body = responses.body("system", &[result.message, reply]);
     assert_eq!(body["input"][1]["encrypted_content"], "private");
@@ -196,7 +196,7 @@ fn responses_and_gemini_keep_native_tool_continuations_and_meter_thinking() -> R
     assert_eq!(body["tools"][0]["strict"], false);
 
     let mut gemini = provider(Api::Gemini);
-    gemini.effort = "medium".into();
+    gemini.effort = Effort::Medium;
     let result=gemini.decode(json!({"status":"requires_action","steps":[
             {"type":"thought","signature":"keep-this"},
             {"type":"function_call","id":"g","name":"memory_sql","arguments":{"statements":["SELECT 1"]}}
@@ -204,9 +204,9 @@ fn responses_and_gemini_keep_native_tool_continuations_and_meter_thinking() -> R
     assert_eq!(result.usage.output, 50);
     assert_eq!(result.usage.reasoning, 20);
     assert_eq!(result.usage.cost_nanousd, 980_000);
-    let mut reply = Message::text("tool", "one");
+    let mut reply = Message::text(Role::Tool, "one");
     reply.call_id = Some("g".into());
-    let body = gemini.body("system", &[Message::text("user", "query"), result.message, reply]);
+    let body = gemini.body("system", &[Message::text(Role::User, "query"), result.message, reply]);
     assert_eq!(body["input"][1]["signature"], "keep-this");
     assert_eq!(body["input"][3]["name"], "memory_sql");
     assert_eq!(body["input"][3]["call_id"], "g");
@@ -222,12 +222,12 @@ fn changing_models_uses_transcript_context_without_foreign_reasoning_or_calls() 
             {"type":"reasoning","encrypted_content":"secret-continuation"},
             {"type":"function_call","call_id":"call","name":"read_file","arguments":"{\"path\":\"a.rs\"}"}
         ],"usage":{"input_tokens":10,"output_tokens":10}}))?;
-    let mut tool = Message::text("tool", "file content");
+    let mut tool = Message::text(Role::Tool, "file content");
     tool.call_id = Some("call".into());
     let history = vec![
-        Message::text("user", "original requirement"),
-        Message::text("checkpoint", "Historical checkpoint: earlier work report"),
-        Message::text("user", "read the file"),
+        Message::text(Role::User, "original requirement"),
+        Message::text(Role::Checkpoint, "Historical checkpoint: earlier work report"),
+        Message::text(Role::User, "read the file"),
         result.message,
         tool,
     ];
@@ -276,7 +276,7 @@ fn unknown_prices_remain_visible_and_content_blocks_are_supported() -> Result<()
 #[test]
 fn provider_usage_and_native_tool_history_round_trip() -> Result<()> {
     let p = provider(Api::Openai);
-    let thread_message = Message::text("thread", "Message #1 from thread 2: hello");
+    let thread_message = Message::text(Role::Thread, "Message #1 from thread 2: hello");
     assert_eq!(p.body("system", std::slice::from_ref(&thread_message))["messages"][1]["role"], "user");
     let completion=p.decode(json!({"choices":[{"message":{"role":"assistant","content":null,"reasoning_content":"opaque",
             "tool_calls":[{"id":"a","function":{"name":"memory_sql","arguments":"{\"statements\":[\"SELECT 1\"]}"}}]},"finish_reason":"tool_calls"}],
@@ -290,7 +290,7 @@ fn provider_usage_and_native_tool_history_round_trip() -> Result<()> {
             "usage":{"input_tokens":200,"cache_read_input_tokens":800,"cache_creation_input_tokens":100,"output_tokens":50}}))?;
     assert_eq!(completion.usage.input, 1100);
     assert_eq!(completion.usage.cost_nanousd, 1_230_000);
-    let mut result = Message::text("tool", "ok");
+    let mut result = Message::text(Role::Tool, "ok");
     result.call_id = Some("b".into());
     let body = p.body("system", &[completion.message, result]);
     assert_eq!(body["messages"][1]["content"][0]["tool_use_id"], "b");

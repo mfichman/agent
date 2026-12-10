@@ -1,6 +1,7 @@
 use ::agent::{
     session::Agent,
-    protocol::{Request, Response},
+    protocol::{Effort, Request, Response},
+
     server::{self, Config, Server},
     store::Store,
     wire::{Identity, RemoteAgent},
@@ -29,6 +30,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map(String::as_str).context("Missing argument; run agent help");
     let number = |i| -> Result<i64> { Ok(arg(i)?.parse()?) };
+    let effort = |i| Effort::parse(arg(i)?).context("Effort must be low, medium, high, or max");
     let default_command = if cfg!(feature = "ui") { "ui" } else { "help" };
     let directory = Path::new(args.get(1).map_or("data", String::as_str));
     let request = match args.first().map_or(default_command, String::as_str) {
@@ -66,7 +68,7 @@ fn main() -> Result<()> {
         "resume-queue" => Request::ResumeQueue { thread: number(2)? },
         "remove-queued" => Request::RemoveQueuedMessage { thread: number(2)?, message: number(3)? },
         "model" => Request::SetModel { thread: number(2)?, model: arg(3)?.into() },
-        "effort" => Request::SetEffort { thread: number(2)?, effort: arg(3)?.into() },
+        "effort" => Request::SetEffort { thread: number(2)?, effort: effort(3)? },
         _ => {
             println!("{USAGE}");
             return Ok(());

@@ -2,7 +2,8 @@
 //! thread activity dots, labels/formatting, and tool-group folding. Everything
 //! here depends only on protocol types, so it stays testable without GPUI.
 
-use crate::protocol::{Message, Overview, Request, Thread};
+use crate::protocol::{Effort, Message, Overview, Request, Role, Thread, ThreadState};
+
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +31,7 @@ impl ThreadActivity {
     pub(super) fn refresh(&mut self, threads: &[Thread]) {
         self.0.retain(|id, _| threads.iter().any(|thread| thread.id == *id));
         for thread in threads {
-            self.observe(thread.id, thread.state == "running", false);
+            self.observe(thread.id, thread.state == ThreadState::Running, false);
         }
     }
 
@@ -54,13 +55,8 @@ pub(super) fn project_chat(overview: &Overview, project: i64, last_chat: Option<
 }
 
 /// How a thinking level reads in the composer.
-pub(super) fn effort_label(effort: &str) -> &'static str {
-    match effort {
-        "low" => "Low thinking",
-        "medium" => "Medium thinking",
-        "max" => "Max thinking",
-        _ => "High thinking",
-    }
+pub(super) fn effort_label(effort: Effort) -> &'static str {
+    ["Low thinking", "Medium thinking", "High thinking", "Max thinking"][effort as usize]
 }
 
 /// 1234567 -> "1,234,567"
@@ -86,12 +82,12 @@ pub(super) fn completed_tool_groups(
     running: bool,
 ) -> impl Iterator<Item = (usize, usize)> + '_ {
     let end = if running {
-        messages.iter().rposition(|message| message.role == "user").unwrap_or(0)
+        messages.iter().rposition(|message| message.role == Role::User).unwrap_or(0)
     } else {
         messages.len()
     };
     messages[..end]
-        .chunk_by(|_, next| next.role != "user")
+        .chunk_by(|_, next| next.role != Role::User)
         .scan(0, |offset, turn| {
             let start = *offset;
             *offset += turn.len();
@@ -131,7 +127,7 @@ impl DeleteTarget {
     /// or a thread it would delete is running.
     pub(super) fn confirmation(self, overview: &Overview) -> Option<(&'static str, String)> {
         let count = |threads: Vec<&Thread>| {
-            let idle = threads.iter().all(|t| t.state != "running");
+            let idle = threads.iter().all(|t| t.state != ThreadState::Running);
             idle.then(|| {
                 if threads.len() == 1 {
                     "1 thread".to_string()
@@ -151,7 +147,7 @@ impl DeleteTarget {
                 Some(("Delete project?", text))
             }
             Self::Thread(id) => {
-                let thread = overview.threads.iter().find(|t| t.id == id && t.state != "running")?;
+                let thread = overview.threads.iter().find(|t| t.id == id && t.state != ThreadState::Running)?;
                 let text =
                     format!("Delete “{}” and its conversation history? This can’t be undone.", thread.title);
                 Some(("Delete thread?", text))

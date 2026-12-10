@@ -1,6 +1,6 @@
 //! Google Gemini Interactions.
 use super::{add_thinking, arguments, content_text, ApiFormat, Completion};
-use crate::protocol::{Message, ToolCall, Usage};
+use crate::protocol::{Message, Role, ToolCall, Usage};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
@@ -12,7 +12,7 @@ impl ApiFormat for Format {
         for message in messages {
             if let Some(native) = message.native.as_ref().and_then(Value::as_array) {
                 input.extend(native.iter().cloned());
-            } else if message.role == "tool" {
+            } else if message.role == Role::Tool {
                 let call =
                     messages.iter().flat_map(|m| &m.calls).find(|c| Some(&c.id) == message.call_id.as_ref());
                 let mut result = vec![json!({"type":"text","text":message.text})];
@@ -26,7 +26,7 @@ impl ApiFormat for Format {
                     json!({"type":"function_result","name":name,"call_id":message.call_id,"result":result}),
                 );
             } else {
-                let kind = if message.role == "assistant" { "model_output" } else { "user_input" };
+                let kind = if message.role == Role::Assistant { "model_output" } else { "user_input" };
                 input.push(json!({"type":kind,"content":[{"type":"text","text":message.text}]}));
             }
         }
@@ -42,7 +42,7 @@ impl ApiFormat for Format {
         let u = &value["usage"];
         let count = |key: &str| u[key].as_u64().unwrap_or(0);
         let items = value["steps"].as_array().context("Provider response has no output items")?;
-        let mut message = Message::text("assistant", "");
+        let mut message = Message::text(Role::Assistant, "");
         message.native = Some(json!(items));
         for item in items {
             match item["type"].as_str() {

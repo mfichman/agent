@@ -6,13 +6,14 @@ impl Workbench {
         let rows = self.overview.providers.iter().filter_map(|provider| {
             let field = self.keys.get(&provider.key_env)?.clone();
             let key_env = provider.key_env.clone();
-            let status = match provider.source.as_str() {
-                "saved" => "Key saved".to_string(),
-                "environment" => format!("Using {} from the agent's environment", provider.key_env),
-                _ => "No key".to_string(),
+            let status = match provider.source {
+                ProviderSource::Saved => "Key saved".to_string(),
+                ProviderSource::Environment => format!("Using {} from the environment", provider.key_env),
+                ProviderSource::None => "No key".to_string(),
             };
+            let color = if provider.source == ProviderSource::None { p.muted } else { p.ink };
             let save = Button::new(SharedString::from(format!("save-{key_env}")))
-                .label(if provider.source.is_empty() { "Save" } else { "Replace" })
+                .label(if provider.source == ProviderSource::None { "Save" } else { "Replace" })
                 .primary()
                 .small()
                 .disabled(field.read(cx).value().trim().is_empty())
@@ -25,7 +26,7 @@ impl Workbench {
                         this.request(Request::SetKey { key_env: key_env.clone(), key }, cx);
                     }
                 }));
-            let remove = (provider.source == "saved").then(|| {
+            let remove = (provider.source == ProviderSource::Saved).then(|| {
                 let name = provider.name.clone();
                 Button::new(SharedString::from(format!("remove-{key_env}")))
                     .label("Remove")
@@ -51,8 +52,8 @@ impl Workbench {
                                     .gap_1p5()
                                     .min_w_0()
                                     .text_size(px(12.))
-                                    .text_color(if provider.source.is_empty() { p.muted } else { p.ink })
-                                    .when(!provider.source.is_empty(), |row| {
+                                    .text_color(color)
+                                    .when(provider.source != ProviderSource::None, |row| {
                                         row.child(div().size(px(6.)).rounded_full().bg(p.ink))
                                     })
                                     .child(div().truncate().child(status)),

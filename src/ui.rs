@@ -121,8 +121,8 @@ struct RunApproval {
     reply: mpsc::Sender<ClientResponse>,
 }
 
-fn workbench_capabilities() -> Vec<String> {
-    vec!["state".into(), "ask".into(), RUN_APPROVAL_CAPABILITY.into()]
+fn workbench_capabilities() -> Vec<Capability> {
+    vec![Capability::State, Capability::Ask, Capability::ApproveRun]
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -196,9 +196,9 @@ impl Workbench {
             state
         });
         let models = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
-        let levels = EFFORTS
+        let levels = Effort::ALL
             .into_iter()
-            .map(|value| Choice { value: value.into(), title: effort_label(value).into() });
+            .map(|value| Choice { value: value.as_str().into(), title: effort_label(value).into() });
         let efforts = cx.new(|cx| SelectState::new(levels.collect(), None, window, cx));
         let project_dialog = cx.new(|cx| ProjectDialog::new(window, cx));
         let subscriptions = vec![
@@ -213,7 +213,7 @@ impl Workbench {
             cx.subscribe_in(&models, window, |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
                 let SelectEvent::Confirm(Some(model)) = event else { return };
                 if let Some(view) = &this.current {
-                    if view.thread.model != *model && view.thread.state != "running" {
+                    if view.thread.model != *model && view.thread.state != ThreadState::Running {
                         let thread = view.thread.id;
                         this.request(Request::SetModel { thread, model: model.clone() }, cx);
                     }
@@ -222,9 +222,10 @@ impl Workbench {
             cx.subscribe_in(&efforts, window, |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
                 let SelectEvent::Confirm(Some(effort)) = event else { return };
                 if let Some(view) = &this.current {
-                    if view.thread.effort != *effort && view.thread.state != "running" {
+                    let effort = Effort::parse(effort).unwrap_or_default();
+                    if view.thread.effort != effort && view.thread.state != ThreadState::Running {
                         let thread = view.thread.id;
-                        this.request(Request::SetEffort { thread, effort: effort.clone() }, cx);
+                        this.request(Request::SetEffort { thread, effort }, cx);
                     }
                 }
             }),
@@ -274,7 +275,7 @@ impl Workbench {
     }
 
     fn running(&self) -> bool {
-        self.current.as_ref().is_some_and(|view| view.thread.state == "running")
+        self.current.as_ref().is_some_and(|view| view.thread.state == ThreadState::Running)
     }
 
     fn create_chat_request(&self, cx: &App) -> Option<Request> {
@@ -485,7 +486,8 @@ impl Workbench {
             Event::Sent { thread, text } => {
                 // A short run can finish before the first overview poll sees it working.
                 if self.current.as_ref().is_some_and(|view| {
-                    view.thread.id == thread && (view.thread.state == "running" || view.queued.is_empty())
+                    view.thread.id == thread
+                        && (view.thread.state == ThreadState::Running || view.queued.is_empty())
                 }) {
                     self.thread_activity.observe(thread, true, false);
                 }
@@ -625,8 +627,8 @@ impl Workbench {
         if self.models.read(cx).selected_value() != Some(&view.thread.model) {
             select(&self.models, Some(view.thread.model.clone()), window, cx);
         }
-        if self.efforts.read(cx).selected_value() != Some(&view.thread.effort) {
-            select(&self.efforts, Some(view.thread.effort.clone()), window, cx);
+        if self.efforts.read(cx).selected_value().map(String::as_str) != Some(view.thread.effort.as_str()) {
+            select(&self.efforts, Some(view.thread.effort.as_str().into()), window, cx);
         }
         if switched
             || previous.is_some_and(|old| {
@@ -637,7 +639,7 @@ impl Workbench {
         }
         self.thread_activity.observe(
             view.thread.id,
-            view.thread.state == "running",
+            view.thread.state == ThreadState::Running,
             window.is_window_active() && !self.show_settings && !self.adding_project && !self.opening,
         );
         self.current = Some(view);

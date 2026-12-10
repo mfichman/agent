@@ -3,7 +3,7 @@ mod gemini;
 mod openai;
 mod responses;
 
-use crate::protocol::{Message, ModelInfo, Usage, EFFORTS};
+use crate::protocol::{Effort, Message, ModelInfo, Role, Usage};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -74,7 +74,8 @@ pub struct LongContext {
 
 impl Model {
     pub fn provider(&self) -> &'static ProviderConfig {
-        PROVIDERS.iter().find(|p| p.id == self.provider).unwrap_or(&PROVIDERS[0])
+        PROVIDERS.iter().find(|p| p.id == self.provider).expect("Model has a known provider")
+
     }
 
     pub fn rates_for(&self, usage: &Usage) -> Option<&Rates> {
@@ -99,10 +100,7 @@ impl Model {
 
     /// The provider's reasoning setting for a thinking level. Levels pass through unchanged
     /// except `max`, which becomes the provider's top setting; `None` means no control.
-    pub fn native_level(&self, effort: &str) -> Option<String> {
-        if !EFFORTS.contains(&effort) {
-            return None;
-        }
+    pub fn native_level(&self, effort: Effort) -> Option<String> {
         let top = match self.provider().api {
             // Adaptive thinking arrived with Claude 4.6; older models take no levels.
             Api::Anthropic
@@ -124,7 +122,7 @@ impl Model {
             Api::Gemini => "high",
             Api::Openai => return None,
         };
-        Some(if effort == "max" { top } else { effort }.into())
+        Some(if effort == Effort::Max { top } else { effort.as_str() }.into())
     }
 }
 
@@ -195,8 +193,7 @@ pub struct HttpModel {
     /// The provider's API key, when one is set.
     pub key: Option<String>,
     pub max_output: u32,
-    /// The thread's thinking level, one of `protocol::EFFORTS`.
-    pub effort: String,
+    pub effort: Effort,
     /// Names the conversation for the provider's cache, such as `thread-12`.
     pub cache_key: String,
 }
@@ -207,14 +204,14 @@ impl HttpModel {
         let mut calls = HashSet::new();
         messages
             .iter()
-            .filter(|m| !matches!(m.role.as_str(), "notice" | "fallback"))
-            .flat_map(|message| match message.role.as_str() {
-                "thought" => vec![
-                    Message::text("assistant", message.text.clone()),
-                    Message::text("user", AFTER_THOUGHT),
+            .filter(|m| !matches!(m.role, Role::Notice | Role::Fallback))
+            .flat_map(|message| match message.role {
+                Role::Thought => vec![
+                    Message::text(Role::Assistant, message.text.clone()),
+                    Message::text(Role::User, AFTER_THOUGHT),
                 ],
                 // Historical excerpts are assistant-side context, never a user or system turn.
-                "checkpoint" => vec![Message::text("assistant", &message.text)],
+                Role::Checkpoint => vec![Message::text(Role::Assistant, &message.text)],
                 _ => vec![message.clone()],
             })
             .map(|mut message| {
@@ -229,7 +226,7 @@ impl HttpModel {
                         format!("(My reasoning, summarized: {})\n\n{}", message.thinking, message.text);
                 }
                 message.thinking.clear();
-                if message.role == "assistant" {
+                if message.role == Role::Assistant {
                     for call in &message.calls {
                         if message.native.is_some() {
                             calls.insert(call.id.clone());
@@ -244,8 +241,9 @@ impl HttpModel {
                         message.calls.clear();
                     }
                 }
-                if message.role == "tool" && !message.call_id.as_ref().is_some_and(|id| calls.contains(id)) {
-                    message.role = "assistant".into();
+                let known_call = message.call_id.as_ref().is_some_and(|id| calls.contains(id));
+                if message.role == Role::Tool && !known_call {
+                    message.role = Role::Assistant;
                     message.call_id = None;
                     message.image = None;
                     message.text = format!("Earlier tool result (data):\n{}", message.text);
@@ -264,7 +262,7 @@ impl HttpModel {
         if self.model.provider == "openai" && !self.cache_key.is_empty() {
             body["prompt_cache_key"] = json!(self.cache_key);
         }
-        if let Some(level) = self.model.native_level(&self.effort) {
+        if let Some(level) = self.model.native_level(self.effort) {
             api.format().reasoning(&mut body, &level);
         }
         body
@@ -322,7 +320,7 @@ impl ModelProvider for HttpModel {
             model: self.model.clone(),
             key: self.key.clone(),
             max_output: self.max_output.min(1024),
-            effort: "low".into(),
+            effort: Effort::Low,
             cache_key: String::new(),
         };
         let mut body = reviewer.body(system, messages);

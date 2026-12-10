@@ -95,7 +95,7 @@ fn app_queries_only_expose_public_views_and_cannot_write() -> Result<()> {
     let store = Store::open(dir.path())?;
     store.create_project("project", project.path().to_str().unwrap())?;
     let thread = store.create_thread(1, "task", "test")?;
-    let mut message = Message::text("assistant", "public reply");
+    let mut message = Message::text(Role::Assistant, "public reply");
     message.native = Some(json!({"private_provider_state":"secret"}));
     store.append(thread, &message)?;
     store.0.execute(
@@ -168,7 +168,7 @@ fn attachments_survive_reopen_and_cascade_in_all_thread_deletion_paths() -> Resu
     let mut refs = Vec::new();
     for title in ["single", "bulk", "anchor"] {
         let thread = store.create_thread(1, title, "test")?;
-        let mut message = Message::text("tool", "attached");
+        let mut message = Message::text(Role::Tool, "attached");
         let image = AttachmentImage { mime_type: "image/png".into(), bytes: vec![1, 2, 3] };
         store.append_attachment(thread, &mut message, image, "Preview".into())?;
         refs.push((thread, message.attachment.unwrap().id));
@@ -270,7 +270,7 @@ fn deleting_below_keeps_the_anchor_newer_threads_and_other_projects() -> Result<
     store.finish(older, None)?;
     store.delete_threads_below(anchor)?;
     assert_eq!(store.threads()?.iter().map(|t| t.id).collect::<Vec<_>>(), [newer, anchor, foreign]);
-    assert_eq!(store.thread(anchor)?.state, "running");
+    assert_eq!(store.thread(anchor)?.state, ThreadState::Running);
     assert_eq!(store.messages(anchor)?[0].text, "Keep this conversation");
     assert_eq!(store.query("SELECT count(*) FROM app_usage", SQL_DEFAULT_BYTES)?["rows"], json!([[0]]));
     assert_eq!(store.query("SELECT text FROM app_inbox", SQL_DEFAULT_BYTES)?["rows"], json!([["keep this"]]));
@@ -342,7 +342,7 @@ fn thread_inbox_survives_reopening_and_delivers_once_in_order() -> Result<()> {
     let outsider = store.create_thread(2, "outsider", "test")?;
     assert!(store.send_thread_message(outsider, target, "cross-project").is_err());
     assert!(store.send_thread_message(source, outsider, "cross-project").is_err());
-    assert_eq!(store.thread(target)?.state, "idle");
+    assert_eq!(store.thread(target)?.state, ThreadState::Idle);
     assert_eq!(store.view(target)?.messages.len(), 2);
     assert!(store.messages(target)?.is_empty());
     assert_eq!(
@@ -356,7 +356,7 @@ fn thread_inbox_survives_reopening_and_delivers_once_in_order() -> Result<()> {
     let mut store = Store::open(dir.path())?;
     let delivered = store.deliver_inbox(target)?;
     assert_eq!(delivered.len(), 2);
-    assert_eq!(delivered[0].role, "thread");
+    assert_eq!(delivered[0].role, Role::Thread);
     assert!(delivered[0].text.contains(&format!("from thread {source}")));
     assert!(delivered[0].text.ends_with("first"));
     assert!(delivered[1].text.ends_with("second"));

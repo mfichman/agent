@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     connected_clients::ConnectedClients,
     model::Rates,
-    protocol::{ToolCall, Usage},
+    protocol::{Effort, Role, ThreadState, ToolCall, Usage},
     store::{SqliteMemory, SQL_DEFAULT_BYTES},
 };
 use serde_json::json;
@@ -32,7 +32,7 @@ impl ModelProvider for Script {
     fn complete(&self, system: &str, messages: &[Message]) -> Result<Completion> {
         assert!(system.contains("EMPTY SQLite"));
         let mut step = self.0.lock().unwrap();
-        let mut message = Message::text("assistant", "");
+        let mut message = Message::text(Role::Assistant, "");
         match *step {
             0 => {
                 message.calls = vec![
@@ -98,7 +98,7 @@ fn run_edits_files_organizes_memory_and_accounts_for_each_model_call() -> Result
     assert_eq!(view.usage.input, 300);
     assert_eq!(view.usage.cost_nanousd, 1_500_000);
     assert_eq!(view.thread.cost_nanousd, 1_500_000);
-    assert_eq!(view.thread.state, "idle");
+    assert_eq!(view.thread.state, ThreadState::Idle);
     assert_eq!(std::fs::read_to_string(project.path().join("answer.txt"))?, "42");
     let mut memory = SqliteMemory::open(&dir.path().join("memory.sqlite"))?;
     assert_eq!(
@@ -118,7 +118,7 @@ fn run_commands_execute_without_approval() -> Result<()> {
 
     impl ModelProvider for RunScript {
         fn complete(&self, _system: &str, messages: &[Message]) -> Result<Completion> {
-            let mut message = Message::text("assistant", "Finished");
+            let mut message = Message::text(Role::Assistant, "Finished");
             if messages.len() == 1 {
                 for file in ["automatic", "approved", "denied"] {
                     let (program, args) = if cfg!(windows) {
@@ -287,7 +287,7 @@ fn running_threads_receive_inbox_messages_at_the_next_model_call() -> Result<()>
                 }
                 1 => assert!(messages
                     .iter()
-                    .any(|m| m.role == "thread" && m.text.ends_with("mid-run message"))),
+                    .any(|m| m.role == Role::Thread && m.text.ends_with("mid-run message"))),
                 _ => {}
             }
             self.script.complete(system, messages)
@@ -299,7 +299,7 @@ fn running_threads_receive_inbox_messages_at_the_next_model_call() -> Result<()>
     store.create_project("project", project.path().to_str().unwrap())?;
     let sender = store.create_thread(1, "sender", "fake")?;
     let recipient = store.create_thread(1, "recipient", "fake")?;
-    store.set_effort(recipient, "low")?;
+    store.set_effort(recipient, Effort::Low)?;
     store.start(recipient, "work")?;
     let provider =
         DuringCall { store: Store::open(dir.path())?, script: Script(Mutex::new(0)), sender, recipient };
@@ -317,7 +317,7 @@ fn running_threads_receive_inbox_messages_at_the_next_model_call() -> Result<()>
             store: &shared_store(dir.path())?,
         },
     )?;
-    assert_eq!(store.messages(recipient)?.iter().filter(|m| m.role == "thread").count(), 1);
+    assert_eq!(store.messages(recipient)?.iter().filter(|m| m.role == Role::Thread).count(), 1);
     assert!(store.deliver_inbox(recipient)?.is_empty());
     Ok(())
 }
@@ -330,14 +330,15 @@ fn interrupted_tool_batches_are_repaired_for_the_next_turn() -> Result<()> {
     store.create_project("test", project.path().to_str().unwrap())?;
     let id = store.create_thread(1, "task", "fake")?;
     store.start(id, "work")?;
-    let mut message = Message::text("assistant", "");
+    let mut message = Message::text(Role::Assistant, "");
     message.calls = vec![ToolCall { id: "pending".into(), name: "run".into(), arguments: json!({}) }];
     store.append(id, &message)?;
     store.finish(id, Some("Stopped"))?;
     let messages = store.messages(id)?;
     assert_eq!(messages[2].call_id.as_deref(), Some("pending"));
     store.start(id, "Continue")?;
-    assert_eq!(store.thread(id)?.state, "running");
+    assert_eq!(store.thread(id)?.state, ThreadState::Running);
     assert!(store.start(id, "Duplicate").is_err());
     Ok(())
 }
+

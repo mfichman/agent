@@ -2,7 +2,7 @@ use super::*;
 use crate::protocol::{Project, ToolCall};
 
 fn tool_batch(names: &[&str]) -> Message {
-    let mut message = Message::text("assistant", "");
+    let mut message = Message::text(Role::Assistant, "");
     message.calls = names
         .iter()
         .map(|name| ToolCall { id: (*name).into(), name: (*name).into(), arguments: Default::default() })
@@ -13,17 +13,17 @@ fn tool_batch(names: &[&str]) -> Message {
 #[test]
 fn tool_runs_fold_per_turn_only_after_it_ends() {
     let messages = [
-        Message::text("user", "Inspect the project"),
+        Message::text(Role::User, "Inspect the project"),
         tool_batch(&["list_files", "search"]),
-        Message::text("tool", "Search results"),
-        Message::text("assistant", "I'll read the UI code next."),
+        Message::text(Role::Tool, "Search results"),
+        Message::text(Role::Assistant, "I'll read the UI code next."),
         tool_batch(&["read_file"]),
-        Message::text("assistant", "Here's what I found."),
-        Message::text("user", "Thanks"),
-        Message::text("assistant", "You're welcome."),
-        Message::text("user", "Make the change"),
+        Message::text(Role::Assistant, "Here's what I found."),
+        Message::text(Role::User, "Thanks"),
+        Message::text(Role::Assistant, "You're welcome."),
+        Message::text(Role::User, "Make the change"),
         tool_batch(&["edit_file"]),
-        Message::text("thread", "An update from another chat"),
+        Message::text(Role::Thread, "An update from another chat"),
         tool_batch(&["run"]),
     ];
     assert_eq!(completed_tool_groups(&messages, true).collect::<Vec<_>>(), [(1, 3)]);
@@ -34,14 +34,14 @@ fn tool_runs_fold_per_turn_only_after_it_ends() {
 fn completed_background_runs_stay_unread_until_their_transcript_is_shown() {
     let mut activity = ThreadActivity::default();
     let mut threads = [
-        Thread { id: 1, project: 1, state: "running".into(), ..Thread::default() },
-        Thread { id: 2, project: 2, state: "idle".into(), ..Thread::default() },
+        Thread { id: 1, project: 1, state: ThreadState::Running, ..Thread::default() },
+        Thread { id: 2, project: 2, state: ThreadState::Idle, ..Thread::default() },
     ];
     activity.refresh(&threads);
     assert_eq!(activity.dot(1), Some(ThreadDot::Working));
     assert_eq!(activity.dot(2), None);
 
-    threads[0].state = "idle".into();
+    threads[0].state = ThreadState::Idle;
     activity.refresh(&threads);
     activity.observe(2, false, true); // Looking at a different transcript.
     activity.observe(1, false, false); // Refreshing while Settings or another window is in front.
@@ -55,7 +55,7 @@ fn completed_background_runs_stay_unread_until_their_transcript_is_shown() {
     activity.observe(1, true, false);
     activity.refresh(&threads);
     assert_eq!(activity.dot(1), Some(ThreadDot::Unread));
-    threads[0].state = "running".into();
+    threads[0].state = ThreadState::Running;
     activity.refresh(&threads);
     assert_eq!(activity.dot(1), Some(ThreadDot::Working));
     activity.observe(1, false, true); // The final transcript is already in view.
@@ -99,11 +99,10 @@ fn token_counts_are_grouped_by_thousands() {
 
 #[test]
 fn labels_and_cost_format_the_composer_strings() {
-    assert_eq!(effort_label("low"), "Low thinking");
-    assert_eq!(effort_label("medium"), "Medium thinking");
-    assert_eq!(effort_label("max"), "Max thinking");
-    assert_eq!(effort_label("high"), "High thinking");
-    assert_eq!(effort_label(""), "High thinking");
+    assert_eq!(effort_label(Effort::Low), "Low thinking");
+    assert_eq!(effort_label(Effort::Medium), "Medium thinking");
+    assert_eq!(effort_label(Effort::Max), "Max thinking");
+    assert_eq!(effort_label(Effort::default()), "High thinking");
     assert_eq!(cost(0, 0), "$0.0000");
     assert_eq!(cost(1_500_000, 0), "$0.0015");
     assert_eq!(cost(1_500_000, 2), "$0.0015 + unknown");

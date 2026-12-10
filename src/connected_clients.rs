@@ -29,7 +29,7 @@ impl Session {
     /// Only workbenches that can approve commands see approval requests.
     fn visible(&self, query: &ClientQuery) -> bool {
         !matches!(query.request, ClientRequest::ApproveRun { .. })
-            || self.info.capabilities.iter().any(|cap| cap == RUN_APPROVAL_CAPABILITY)
+            || self.info.capabilities.contains(&Capability::ApproveRun)
     }
 }
 
@@ -44,11 +44,7 @@ impl Default for ConnectedClients {
 impl ConnectedClients {
     /// Records a client's poll and its replies, and returns the queries waiting for it.
     pub fn poll(&self, info: ClientInfo, replies: Vec<ClientReply>) -> Result<Vec<ClientQuery>> {
-        if info.platform.len() > 64
-            || info.capabilities.len() > 16
-            || info.capabilities.iter().any(|s| s.len() > 64)
-            || replies.len() > 16
-        {
+        if info.platform.len() > 64 || info.capabilities.len() > 16 || replies.len() > 16 {
             bail!("Invalid client poll");
         }
         let mut sessions = crate::lock(&self.sessions);
@@ -88,12 +84,12 @@ impl ConnectedClients {
             let session = sessions.get_mut(client).filter(|s| s.seen.elapsed() < LEASE);
             let session = session.context("Client not connected")?;
             let capability = match request {
-                ClientRequest::State => "state",
-                ClientRequest::Ask { .. } => "ask",
-                ClientRequest::ApproveRun { .. } => RUN_APPROVAL_CAPABILITY,
+                ClientRequest::State => Capability::State,
+                ClientRequest::Ask { .. } => Capability::Ask,
+                ClientRequest::ApproveRun { .. } => Capability::ApproveRun,
             };
-            if !session.info.capabilities.iter().any(|s| s == capability) {
-                bail!("Client does not support {capability}");
+            if !session.info.capabilities.contains(&capability) {
+                bail!("Client does not support {capability:?}");
             }
             if session.pending.len() >= 16 {
                 bail!("Client already has 16 pending queries");

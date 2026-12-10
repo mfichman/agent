@@ -1,6 +1,6 @@
 //! Anthropic Messages.
 use super::{add_thinking, ApiFormat, Completion};
-use crate::protocol::{Message, ToolCall, Usage};
+use crate::protocol::{Message, Role, ToolCall, Usage};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
@@ -10,7 +10,7 @@ impl ApiFormat for Format {
     fn build(&self, model: &str, system: &str, messages: &[Message], max_output: u32) -> Value {
         let mut history: Vec<Value> = Vec::new();
         for m in messages {
-            let (role, content) = if m.role == "tool" {
+            let (role, content) = if m.role == Role::Tool {
                 let content = match &m.image {
                     Some(image) => json!([
                         {"type":"text","text":m.text},
@@ -22,7 +22,7 @@ impl ApiFormat for Format {
             } else if let Some(native) = &m.native {
                 (m.role.as_str(), native.clone())
             } else {
-                let role = if m.role == "thread" { "user" } else { m.role.as_str() };
+                let role = if m.role == Role::Thread { "user" } else { m.role.as_str() };
                 (role, json!([{"type":"text","text":m.text}]))
             };
             // Consecutive turns from the same role merge into one message.
@@ -56,7 +56,7 @@ impl ApiFormat for Format {
         let u = &value["usage"];
         let count = |key: &str| u[key].as_u64().unwrap_or(0);
         let content = value["content"].as_array().context("Provider response has no content")?;
-        let mut message = Message::text("assistant", "");
+        let mut message = Message::text(Role::Assistant, "");
         message.native = Some(json!(content));
         for block in content {
             match block["type"].as_str() {

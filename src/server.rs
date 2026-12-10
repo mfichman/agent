@@ -89,7 +89,7 @@ impl ModelSettings {
 impl Server {
     pub fn new(directory: PathBuf, config: Config) -> Result<Arc<Self>> {
         let store = Store::open(&directory)?;
-        for thread in store.threads()?.iter().filter(|t| t.state == "running") {
+        for thread in store.threads()?.iter().filter(|t| t.state == ThreadState::Running) {
             store.finish(
                 thread.id,
                 Some("Daemon restarted during this run. Check the workspace before continuing."),
@@ -117,13 +117,12 @@ impl Server {
                     name: p.name.into(),
                     key_env: p.key_env.into(),
                     source: if settings.keys.contains_key(p.key_env) {
-                        "saved"
+                        ProviderSource::Saved
                     } else if settings.key(p.key_env).is_some() {
-                        "environment"
+                        ProviderSource::Environment
                     } else {
-                        ""
-                    }
-                    .into(),
+                        ProviderSource::None
+                    },
                 });
                 Ok(Response::Overview(Overview {
                     models: models.map(Model::info).collect(),
@@ -199,7 +198,7 @@ impl Server {
             Request::SetEffort { thread, effort } => {
                 let _runs = lock(&self.runs);
                 let store = lock(&self.store);
-                store.set_effort(thread, &effort)?;
+                store.set_effort(thread, effort)?;
                 Ok(Response::Thread(store.view(thread)?))
             }
             Request::Cancel { thread } => {
@@ -256,7 +255,7 @@ impl Server {
             model: model.clone(),
             key: lock(&self.settings).key(model.provider().key_env),
             max_output: self.config.max_output_tokens,
-            effort: info.effort.clone(),
+            effort: info.effort,
             cache_key: format!("thread-{}", info.id),
         };
         let limits =

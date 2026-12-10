@@ -2,8 +2,9 @@ use crate::{
     connected_clients::ConnectedClients,
     lock,
     protocol::{AttachmentImage, ToolCall, ToolImage},
-    protocol::{ClientRequest, ClientResponse, RunCommand, RUN_APPROVAL_CAPABILITY},
+    protocol::{Capability, ClientRequest, ClientResponse, RunCommand},
     store::{SqliteMemory, Store, SQL_DEFAULT_BYTES, SQL_MAX_BYTES, SQL_MIN_BYTES},
+
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -160,7 +161,7 @@ impl Tools<'_> {
                 .clients
                 .list()
                 .into_iter()
-                .find(|client| client.capabilities.iter().any(|cap| cap == RUN_APPROVAL_CAPABILITY))
+                .find(|client| client.capabilities.contains(&Capability::ApproveRun))
                 .context("Command requires approval, but no approval-capable workbench is connected")?;
             let request = ClientRequest::ApproveRun { thread: self.thread, command: command.clone() };
             let response = self.clients.query(&client.id, request, self.cancelled)?;

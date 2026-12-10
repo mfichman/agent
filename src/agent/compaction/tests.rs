@@ -3,13 +3,13 @@ use crate::protocol::ToolCall;
 use serde_json::{json, to_value};
 
 fn tool_batch(specs: &[(&str, serde_json::Value, &str)]) -> Vec<Message> {
-    let mut assistant = Message::text("assistant", "");
+    let mut assistant = Message::text(Role::Assistant, "");
     assistant.native = Some(json!({"data":"opaque tool continuation"}));
     let mut replies = Vec::new();
     for (i, (name, arguments, result)) in specs.iter().enumerate() {
         let id = format!("call-{i}");
         assistant.calls.push(ToolCall { id: id.clone(), name: (*name).into(), arguments: arguments.clone() });
-        let mut reply = Message::text("tool", *result);
+        let mut reply = Message::text(Role::Tool, *result);
         reply.call_id = Some(id);
         replies.push(reply);
     }
@@ -22,8 +22,8 @@ fn checkpoint_preserves_requirements_and_recent_batches_and_survives_reopen() ->
     let store = Store::open(dir.path())?;
     store.create_project("test", dir.path().to_str().unwrap())?;
     let thread = store.create_thread(1, "checkpoint test", "test")?;
-    let first = Message::text("user", "Use SQLite.\nDo not change the API.");
-    let handoff = Message::text("thread", "Another agent (not the user): keep UTF-8 encoding");
+    let first = Message::text(Role::User, "Use SQLite.\nDo not change the API.");
+    let handoff = Message::text(Role::Thread, "Another agent (not the user): keep UTF-8 encoding");
     let bulk = "Bulk tool output\n".repeat(1900);
     let mut old = vec![first.clone()];
     for _ in 0..10 {
@@ -35,16 +35,16 @@ fn checkpoint_preserves_requirements_and_recent_batches_and_survives_reopen() ->
         ("run", json!({"program":"cargo","args":["test"]}), r#"{"exit_code":0,"stdout":"tests passed"}"#),
         ("read_file", json!({"path":"missing"}), "Error: missing fixture"),
     ]));
-    old.push(Message::text("assistant", "Chose SQLite; schema review is still open."));
-    let mut recent = vec![Message::text("user", "Next turn")];
+    old.push(Message::text(Role::Assistant, "Chose SQLite; schema review is still open."));
+    let mut recent = vec![Message::text(Role::User, "Next turn")];
     recent.extend(tool_batch(&[
         ("run", json!({"program":"git","args":["diff"]}), "Exact output"),
         ("read_file", json!({"path":"a.rs"}), "Exact source"),
     ]));
-    recent.push(Message::text("assistant", "Done"));
-    recent.push(Message::text("user", "Second recent turn"));
-    recent.push(Message::text("assistant", "Done again"));
-    recent.push(Message::text("user", "Current request"));
+    recent.push(Message::text(Role::Assistant, "Done"));
+    recent.push(Message::text(Role::User, "Second recent turn"));
+    recent.push(Message::text(Role::Assistant, "Done again"));
+    recent.push(Message::text(Role::User, "Current request"));
     for m in old.iter().chain(&recent) {
         store.append(thread, m)?;
     }
@@ -53,7 +53,7 @@ fn checkpoint_preserves_requirements_and_recent_batches_and_survives_reopen() ->
     assert_eq!(to_value(&compact[..2])?, to_value([first, handoff])?);
     assert_eq!(to_value(&compact[3..])?, to_value(&recent)?);
     let checkpoint = &compact[2];
-    assert_eq!(checkpoint.role, "checkpoint");
+    assert_eq!(checkpoint.role, Role::Checkpoint);
     for text in [
         "Chose SQLite",
         "schema review is still open",
@@ -79,8 +79,8 @@ fn checkpoint_preserves_requirements_and_recent_batches_and_survives_reopen() ->
     drop(store);
 
     let mut store = Store::open(dir.path())?;
-    store.append(thread, &Message::text("assistant", "Small answer"))?;
-    store.append(thread, &Message::text("user", "New turn"))?;
+    store.append(thread, &Message::text(Role::Assistant, "Small answer"))?;
+    store.append(thread, &Message::text(Role::User, "New turn"))?;
     let next = history(&store, thread, store.messages(thread)?, 0, None)?;
     assert_eq!(to_value(&next[..compact.len()])?, to_value(&compact)?);
     assert_eq!(store.model_checkpoint(thread)?.unwrap().0, first_cut);
@@ -90,16 +90,16 @@ fn checkpoint_preserves_requirements_and_recent_batches_and_survives_reopen() ->
             store.append(thread, &m)?;
         }
     }
-    store.append(thread, &Message::text("assistant", "A new decision"))?;
+    store.append(thread, &Message::text(Role::Assistant, "A new decision"))?;
     for text in ["Future request 1", "Future request 2", "Future request 3"] {
-        store.append(thread, &Message::text("user", text))?;
+        store.append(thread, &Message::text(Role::User, text))?;
     }
     let updated = history(&store, thread, store.messages(thread)?, 0, None)?;
     let (new_cut, new_text) = store.model_checkpoint(thread)?.unwrap();
     assert!(new_cut > first_cut);
     assert!(new_text.contains("A new decision"));
     assert!(new_text.contains("Chose SQLite"));
-    assert_eq!(updated.iter().filter(|m| m.role == "checkpoint").count(), 1);
+    assert_eq!(updated.iter().filter(|m| m.role == Role::Checkpoint).count(), 1);
     store.delete_thread(thread)?;
     assert!(store.model_checkpoint(thread)?.is_none());
     Ok(())
@@ -112,12 +112,12 @@ fn does_not_split_active_turn_or_rewrite_small_histories() -> Result<()> {
     store.create_project("test", dir.path().to_str().unwrap())?;
     let thread = store.create_thread(1, "short history", "test")?;
     let mut messages: Vec<_> = (0..4)
-        .flat_map(|_| [Message::text("user", "request"), Message::text("assistant", "answer")])
+        .flat_map(|_| [Message::text(Role::User, "request"), Message::text(Role::Assistant, "answer")])
         .collect();
-    messages.push(Message::text("user", "long active turn"));
+    messages.push(Message::text(Role::User, "long active turn"));
     let bulk = "a".repeat(MIN_RECLAIM);
     messages.extend(tool_batch(&[("read_file", json!({"path":"big"}), &bulk)]));
-    messages.push(Message::text("thread", "Inbox report during the active turn"));
+    messages.push(Message::text(Role::Thread, "Inbox report during the active turn"));
     assert_eq!(to_value(history(&store, thread, messages.clone(), 0, None)?)?, to_value(messages)?);
     assert!(store.model_checkpoint(thread)?.is_none());
     Ok(())
@@ -138,8 +138,8 @@ fn token_trigger_uses_budget_anchor_and_minimum_reclaim() {
     assert_eq!(min_token_reclaim(1_000_000), 32 * 1024);
     assert_eq!(min_token_reclaim(4000), 1024);
     // Estimates are in the right ballpark and grow with the text.
-    let small = estimated_tokens(&[Message::text("user", "hello")]);
-    let large = estimated_tokens(&[Message::text("user", "a".repeat(3000))]);
+    let small = estimated_tokens(&[Message::text(Role::User, "hello")]);
+    let large = estimated_tokens(&[Message::text(Role::User, "a".repeat(3000))]);
     assert!(small < large && large > 900 && large < 1200, "{small} {large}");
 }
 
@@ -149,16 +149,16 @@ fn token_budget_triggers_a_checkpoint_below_the_byte_threshold() -> Result<()> {
     let store = Store::open(dir.path())?;
     store.create_project("test", dir.path().to_str().unwrap())?;
     let bulk = "bulk tool output ".repeat(250); // ~4.5 KiB per reply: far under MIN_RECLAIM
-    let mut messages = vec![Message::text("user", "Original requirement")];
+    let mut messages = vec![Message::text(Role::User, "Original requirement")];
     for _ in 0..2 {
         messages.extend(tool_batch(&[("read_file", json!({"path":"big.rs"}), &bulk)]));
     }
-    messages.push(Message::text("assistant", "An old decision worth keeping."));
-    messages.push(Message::text("user", "Turn two"));
-    messages.push(Message::text("assistant", "Done"));
-    messages.push(Message::text("user", "Turn three"));
-    messages.push(Message::text("assistant", "Done again"));
-    messages.push(Message::text("user", "Current request"));
+    messages.push(Message::text(Role::Assistant, "An old decision worth keeping."));
+    messages.push(Message::text(Role::User, "Turn two"));
+    messages.push(Message::text(Role::Assistant, "Done"));
+    messages.push(Message::text(Role::User, "Turn three"));
+    messages.push(Message::text(Role::Assistant, "Done again"));
+    messages.push(Message::text(Role::User, "Current request"));
 
     // Byte-only: no checkpoint at this size.
     let byte_thread = store.create_thread(1, "byte only", "test")?;
@@ -176,7 +176,7 @@ fn token_budget_triggers_a_checkpoint_below_the_byte_threshold() -> Result<()> {
         store.append(token_thread, m)?;
     }
     let compact = history(&store, token_thread, messages.clone(), 3000, None)?;
-    let checkpoint = compact.iter().find(|m| m.role == "checkpoint").expect("token checkpoint");
+    let checkpoint = compact.iter().find(|m| m.role == Role::Checkpoint).expect("token checkpoint");
     assert!(checkpoint.text.contains("An old decision worth keeping."));
     assert!(compact.iter().any(|m| m.text == "Original requirement"));
     assert_eq!(compact.last().unwrap().text, "Current request");
@@ -195,7 +195,7 @@ fn token_budget_triggers_a_checkpoint_below_the_byte_threshold() -> Result<()> {
 
 #[test]
 fn request_uses_measured_input_and_keeps_the_latest_tool_exchange() {
-    let mut messages = vec![Message::text("user", "Keep the public API")];
+    let mut messages = vec![Message::text(Role::User, "Keep the public API")];
     messages.extend(tool_batch(&[("read_file", json!({}), &"old output ".repeat(220))]));
     messages.extend(tool_batch(&[("read_file", json!({}), "Recent output")]));
     let earlier_estimate = estimated_tokens(&messages[..3]);
@@ -203,7 +203,7 @@ fn request_uses_measured_input_and_keeps_the_latest_tool_exchange() {
     assert!(matches!(roomy, Cow::Borrowed(_)));
     let (compact, _) = request(&messages, 4000, 0, Some((earlier_estimate, 2800)));
     assert_eq!(compact[0].text, "Keep the public API");
-    assert_eq!(compact[1].role, "checkpoint");
+    assert_eq!(compact[1].role, Role::Checkpoint);
     assert_eq!(compact[2].calls[0].id, "call-0");
     assert_eq!(compact[3].call_id.as_deref(), Some("call-0"));
     assert_eq!(compact[3].text, "Recent output");
@@ -223,8 +223,8 @@ fn noisy_excerpts_are_bounded_and_utf8_safe() {
     let mut prefix = Vec::new();
     let text = "🦀\n".repeat(2000);
     for _ in 0..100 {
-        prefix.push(Message::text("assistant", &text));
-        prefix.push(Message::text("notice", &text));
+        prefix.push(Message::text(Role::Assistant, &text));
+        prefix.push(Message::text(Role::Notice, &text));
     }
     let checkpoint = summarize(&prefix);
     assert!(checkpoint.len() <= 2 * SECTION_BUDGET + 512);

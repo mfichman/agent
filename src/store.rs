@@ -79,7 +79,10 @@ impl Store {
     pub fn cached_models(&self) -> Result<Vec<crate::model::Model>> {
         let mut statement = self.0.prepare("SELECT body FROM model_catalog ORDER BY name")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(rows.filter_map(|row| serde_json::from_str(&row.ok()?).ok()).collect())
+        Ok(rows
+            .filter_map(|row| serde_json::from_str::<crate::model::Model>(&row.ok()?).ok())
+            .filter(|m| crate::model::PROVIDERS.iter().any(|p| p.id == m.provider))
+            .collect())
     }
 
     pub fn api_keys(&self) -> Result<std::collections::BTreeMap<String, String>> {
@@ -168,9 +171,9 @@ impl Store {
             project: row.get(1)?,
             title: row.get(2)?,
             model: row.get(3)?,
-            state: row.get(4)?,
+            state: ThreadState::parse(&row.get::<_, String>(4)?),
             cost_nanousd: row.get(5)?,
-            effort: if EFFORTS.contains(&effort.as_str()) { effort } else { DEFAULT_EFFORT.into() },
+            effort: Effort::parse(&effort).unwrap_or_default(),
             unpriced_calls: row.get(7)?,
             worktree_path: row.get(8)?,
         })
@@ -234,7 +237,7 @@ impl Store {
         }
         self.0.execute(
             "INSERT INTO threads(project,title,model,effort) VALUES (?1,?2,?3,?4)",
-            params![project, title.trim(), model, DEFAULT_EFFORT],
+            params![project, title.trim(), model, Effort::default().as_str()],
         )?;
         Ok(self.0.last_insert_rowid())
     }
@@ -257,8 +260,8 @@ impl Store {
                 parent.project,
                 title,
                 parent.model,
-                parent.effort,
-                if task.is_some() { "running" } else { "idle" }
+                parent.effort.as_str(),
+                if task.is_some() { ThreadState::Running.as_str() } else { ThreadState::Idle.as_str() }
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -308,13 +311,10 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_effort(&self, thread: i64, effort: &str) -> Result<()> {
-        if !EFFORTS.contains(&effort) {
-            bail!("Unknown thinking level {effort}");
-        }
+    pub fn set_effort(&self, thread: i64, effort: Effort) -> Result<()> {
         if self.0.execute(
             "UPDATE threads SET effort=?2 WHERE id=?1 AND state!='running'",
-            params![thread, effort],
+            params![thread, effort.as_str()],
         )? != 1
         {
             bail!("Stop the thread before changing its thinking level, and check that it exists");
@@ -465,7 +465,7 @@ impl Store {
             "UPDATE threads SET title=?2 WHERE id=?1 AND title='New chat' AND NOT EXISTS(SELECT 1 FROM messages WHERE thread=?1)",
             params![thread, title],
         )?;
-        Self::append_to(tx, thread, &Message::text("user", text))
+        Self::append_to(tx, thread, &Message::text(Role::User, text))
     }
 
     pub fn finish(&self, thread: i64, error: Option<&str>) -> Result<()> {
@@ -477,11 +477,11 @@ impl Store {
         // This thread's worker is done writing to the transcript. Read it before taking the write lock.
         let messages = self.messages(thread)?;
         let tx = rusqlite::Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
-        if let Some(last) = messages.iter().rposition(|m| m.role == "assistant" && !m.calls.is_empty()) {
+        if let Some(last) = messages.iter().rposition(|m| m.role == Role::Assistant && !m.calls.is_empty()) {
             for call in &messages[last].calls {
                 if !messages[last + 1..].iter().any(|m| m.call_id.as_deref() == Some(&call.id)) {
                     let mut message = Message::text(
-                        "tool",
+                        Role::Tool,
                         "Execution interrupted; inspect the workspace before retrying.",
                     );
                     message.call_id = Some(call.id.clone());
@@ -490,12 +490,10 @@ impl Store {
             }
         }
         if let Some(error) = error {
-            Self::append_to(&tx, thread, &Message::text("notice", error))?;
+            Self::append_to(&tx, thread, &Message::text(Role::Notice, error))?;
         }
-        tx.execute(
-            "UPDATE threads SET state=?2 WHERE id=?1",
-            params![thread, if error.is_some() { "stopped" } else { "idle" }],
-        )?;
+        let state = if error.is_some() { ThreadState::Stopped } else { ThreadState::Idle };
+        tx.execute("UPDATE threads SET state=?2 WHERE id=?1", params![thread, state.as_str()])?;
         if advance && error.is_none() {
             Self::promote_queued(&tx, thread)?;
         }
@@ -619,7 +617,7 @@ fn pending_inbox(db: &Connection, thread: i64) -> Result<Vec<(i64, Message)>> {
         let (id, sender, text, at): (i64, i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
         let text =
             format!("Message #{id} from thread {sender} at {at} UTC (another agent, not the user):\n{text}");
-        Ok((id, Message::text("thread", text)))
+        Ok((id, Message::text(Role::Thread, text)))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }

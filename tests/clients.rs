@@ -29,7 +29,7 @@ fn agent_queries_client_state_and_user_answers_over_authenticated_sockets() -> R
     let (events, receive) = mpsc::channel();
     let actions = session::spawn(
         move |_| Ok(Box::new(agent.lock().unwrap().take().unwrap())),
-        vec!["state".into(), "ask".into()],
+        vec![Capability::State, Capability::Ask],
         move |message| match message {
             Incoming::Event(event) => {
                 let _ = events.send(event);

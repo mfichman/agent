@@ -142,22 +142,27 @@ fn first_message_creates_a_thread_and_survives_request_failures() {
 #[test]
 fn delete_below_counts_only_rows_below_in_the_same_project() {
     let mut overview = Overview {
-        threads: [(4, 1, "idle"), (3, 1, "running"), (2, 2, "running"), (1, 1, "idle")]
-            .map(|(id, project, state)| Thread {
-                id,
-                project,
-                state: state.into(),
-                title: format!("Thread {id}"),
-                ..Thread::default()
-            })
-            .to_vec(),
+        threads: [
+            (4, 1, ThreadState::Idle),
+            (3, 1, ThreadState::Running),
+            (2, 2, ThreadState::Running),
+            (1, 1, ThreadState::Idle),
+        ]
+        .map(|(id, project, state)| Thread {
+            id,
+            project,
+            state,
+            title: format!("Thread {id}"),
+            ..Thread::default()
+        })
+        .to_vec(),
         ..Overview::default()
     };
     assert!(DeleteTarget::ThreadsBelow(4).confirmation(&overview).is_none()); // Running target.
     assert!(DeleteTarget::ThreadsBelow(1).confirmation(&overview).is_none()); // Last row.
     let (_, description) = DeleteTarget::ThreadsBelow(3).confirmation(&overview).unwrap();
     assert!(description.starts_with("Delete 1 thread below “Thread 3”?"));
-    overview.threads[1].state = "idle".into();
+    overview.threads[1].state = ThreadState::Idle;
     let (_, description) = DeleteTarget::ThreadsBelow(4).confirmation(&overview).unwrap();
     assert!(description.starts_with("Delete 2 threads below “Thread 4”?"));
 }

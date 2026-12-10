@@ -3,10 +3,44 @@ use serde_json::Value;
 
 pub const VERSION: u16 = 5;
 
-/// Thinking levels a thread can ask for, least to most. Each model profile turns a level into its
-/// provider's own reasoning setting when the model supports it.
-pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
-pub const DEFAULT_EFFORT: &str = "high";
+#[rustfmt::skip] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role { #[default] User, Assistant, Tool, Thought, Checkpoint, Notice, Fallback, Thread }
+#[rustfmt::skip] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadState { #[default] Idle, Running, Stopped }
+#[rustfmt::skip] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort { Low, Medium, #[default] High, Max }
+#[rustfmt::skip] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderSource { #[serde(rename = "")] #[default] None, Saved, Environment }
+#[rustfmt::skip] #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability { State, Ask, ApproveRun }
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        ["user", "assistant", "tool", "thought", "checkpoint", "notice", "fallback", "thread"][self as usize]
+    }
+}
+impl ThreadState {
+    pub const ALL: [Self; 3] = [Self::Idle, Self::Running, Self::Stopped];
+    pub fn as_str(self) -> &'static str {
+        ["idle", "running", "stopped"][self as usize]
+    }
+    pub fn parse(s: &str) -> Self {
+        Self::ALL.iter().find(|state| state.as_str() == s).copied().unwrap_or_default()
+    }
+}
+impl Effort {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Max];
+    pub fn as_str(self) -> &'static str {
+        ["low", "medium", "high", "max"][self as usize]
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.iter().find(|effort| effort.as_str() == s).copied()
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Packet<T> {
@@ -52,14 +86,13 @@ pub enum Request {
         thread: i64,
         model: String,
     },
-    /// Sets how hard the thread's model thinks: one of `EFFORTS`.
     SetEffort {
         thread: i64,
-        effort: String,
+        effort: Effort,
     },
     PollClient {
         platform: String,
-        capabilities: Vec<String>,
+        capabilities: Vec<Capability>,
         replies: Vec<ClientReply>,
     },
     DeleteThread {
@@ -108,7 +141,7 @@ pub struct ClientInfo {
     pub id: String,
     pub name: String,
     pub platform: String,
-    pub capabilities: Vec<String>,
+    pub capabilities: Vec<Capability>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -117,8 +150,6 @@ pub enum ClientRequest {
     Ask { thread: i64, question: String, choices: Vec<String> },
     ApproveRun { thread: i64, command: RunCommand },
 }
-
-pub const RUN_APPROVAL_CAPABILITY: &str = "approve_run";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunCommand {
@@ -179,8 +210,7 @@ impl Overview {
 pub struct ProviderStatus {
     pub name: String,
     pub key_env: String,
-    /// "saved" (entered in settings), "environment" (set on the daemon), or "" (no key).
-    pub source: String,
+    pub source: ProviderSource,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,10 +232,9 @@ pub struct Thread {
     pub project: i64,
     pub title: String,
     pub model: String,
-    pub state: String,
-    /// One of `EFFORTS`.
+    pub state: ThreadState,
     #[serde(default)]
-    pub effort: String,
+    pub effort: Effort,
     /// Isolated git worktree this thread works in, when one was created for it;
     /// absent means it shares the project directory.
     #[serde(default)]
@@ -233,7 +262,7 @@ pub struct QueuedMessage {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Message {
-    pub role: String,
+    pub role: Role,
     pub text: String,
     #[serde(default)]
     pub calls: Vec<ToolCall>,
@@ -276,8 +305,8 @@ impl ToolImage {
 }
 
 impl Message {
-    pub fn text(role: &str, text: impl Into<String>) -> Self {
-        Self { role: role.into(), text: text.into(), ..Self::default() }
+    pub fn text(role: Role, text: impl Into<String>) -> Self {
+        Self { role, text: text.into(), ..Self::default() }
     }
 }
 

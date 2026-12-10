@@ -1,5 +1,8 @@
 //! Keep the transcript authoritative, and change its model-facing prefix only after a sizable gain.
-use crate::{protocol::Message, store::Store};
+use crate::{
+    protocol::{Message, Role},
+    store::Store,
+};
 use anyhow::Result;
 use std::{borrow::Cow, collections::VecDeque, fmt::Write};
 
@@ -21,21 +24,21 @@ pub(super) fn history(
     let total_tokens = estimated_tokens(&messages);
     let saved = store
         .model_checkpoint(thread)?
-        .filter(|(cut, _)| messages.get(*cut).is_some_and(|m| m.role == "user"));
+        .filter(|(cut, _)| messages.get(*cut).is_some_and(|m| m.role == Role::User));
     let old_cut = saved.as_ref().map_or(0, |(cut, _)| *cut);
     let mut checkpoint = saved;
     let candidate = messages
         .iter()
         .enumerate()
         .rev()
-        .filter(|(_, m)| m.role == "user")
+        .filter(|(_, m)| m.role == Role::User)
         .nth(RECENT_USER_TURNS - 1)
         .map(|(cut, _)| cut);
     if let Some(cut) = candidate.filter(|&cut| cut > old_cut) {
         let mut reclaim = 0;
         let mut reclaim_tokens = 0u64;
         for m in &messages[old_cut..cut] {
-            if !preserve(m) && !matches!(m.role.as_str(), "notice" | "fallback") {
+            if !preserve(m) && !matches!(m.role, Role::Notice | Role::Fallback) {
                 let len = serde_json::to_vec(m)?.len();
                 reclaim += len;
                 reclaim_tokens += tokens_for_bytes(len);
@@ -53,7 +56,7 @@ pub(super) fn history(
     if let Some((cut, text)) = checkpoint {
         let suffix = messages.split_off(cut);
         messages.retain(preserve);
-        messages.push(Message::text("checkpoint", text));
+        messages.push(Message::text(Role::Checkpoint, text));
         messages.extend(suffix);
     }
     Ok(messages)
@@ -113,16 +116,16 @@ pub(super) fn request<'a>(
     let keep = messages
         .iter()
         .rposition(|message| {
-            message.role == "user" || (message.role == "assistant" && !message.calls.is_empty())
+            message.role == Role::User || (message.role == Role::Assistant && !message.calls.is_empty())
         })
         .unwrap_or(0);
     let (prefix, suffix) = messages.split_at(keep);
-    if prefix.iter().any(|message| !preserve(message) && message.role != "checkpoint") {
+    if prefix.iter().any(|message| !preserve(message) && message.role != Role::Checkpoint) {
         let compact = prefix
             .iter()
-            .filter(|m| preserve(m) || m.role == "checkpoint")
+            .filter(|m| preserve(m) || m.role == Role::Checkpoint)
             .cloned()
-            .chain(std::iter::once(Message::text("checkpoint", summarize(prefix))))
+            .chain(std::iter::once(Message::text(Role::Checkpoint, summarize(prefix))))
             .chain(suffix.iter().cloned())
             .collect::<Vec<_>>();
         if estimate(&compact) < original {
@@ -134,10 +137,10 @@ pub(super) fn request<'a>(
     // provider can still continue the exchange, and let the model request smaller reads.
     let excess = adjusted(estimate(&prompt)).saturating_sub(target).saturating_mul(3);
     if excess > 0 {
-        let bytes: u64 = prompt.iter().filter(|m| m.role == "tool").map(|m| m.text.len() as u64).sum();
+        let bytes: u64 = prompt.iter().filter(|m| m.role == Role::Tool).map(|m| m.text.len() as u64).sum();
         let remaining = bytes.saturating_sub(excess);
-        if prompt.iter().any(|m| m.role == "tool" && m.text.len() > 1024) {
-            for message in prompt.to_mut().iter_mut().filter(|m| m.role == "tool") {
+        if prompt.iter().any(|m| m.role == Role::Tool && m.text.len() > 1024) {
+            for message in prompt.to_mut().iter_mut().filter(|m| m.role == Role::Tool) {
                 let limit = ((message.text.len() as u64 * remaining / bytes).max(1024)) as usize;
                 if message.text.len() > limit {
                     message.text = format!(
@@ -153,7 +156,7 @@ pub(super) fn request<'a>(
 }
 
 fn preserve(m: &Message) -> bool {
-    matches!(m.role.as_str(), "user" | "thread")
+    matches!(m.role, Role::User | Role::Thread)
 }
 
 #[derive(Default)]
@@ -209,15 +212,15 @@ fn summarize(prefix: &[Message]) -> String {
         (Section::default(), Section::default(), Section::default(), Section::default());
     let mut calls = &[][..];
     for m in prefix {
-        match m.role.as_str() {
-            "user" | "thread" => calls = &[],
-            "assistant" => {
+        match m.role {
+            Role::User | Role::Thread => calls = &[],
+            Role::Assistant => {
                 calls = &m.calls;
                 if calls.is_empty() && !m.text.trim().is_empty() {
                     reports.push(excerpt(&m.text, 720));
                 }
             }
-            "tool" => {
+            Role::Tool => {
                 let call = calls.iter().find(|c| m.call_id.as_deref() == Some(c.id.as_str()));
                 if m.text.starts_with("Error: ") || m.text.starts_with("Execution interrupted;") {
                     let name = call.map_or("unknown tool", |call| &call.name);
@@ -239,7 +242,7 @@ fn summarize(prefix: &[Message]) -> String {
                     }
                 }
             }
-            "notice" => issues.push(excerpt(&m.text, 400)),
+            Role::Notice => issues.push(excerpt(&m.text, 400)),
             _ => {}
         }
     }

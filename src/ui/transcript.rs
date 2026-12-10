@@ -71,16 +71,16 @@ impl Workbench {
         let mut hide_tools = false;
         let mut rows = Vec::new();
         for (index, message) in messages.iter().enumerate() {
-            if message.role == "tool" {
+            if message.role == Role::Tool {
                 if let (Some(attachment), Some(view)) = (&message.attachment, &self.current) {
                     rows.push(self.attachment_row(view.thread.id, attachment, p, cx));
                 }
                 continue;
             }
-            if message.role == "user" {
+            if message.role == Role::User {
                 hide_tools = false;
             }
-            if message.role == "thought" {
+            if message.role == Role::Thought {
                 rows.push(self.thought_row(index, &message.text, p, cx));
                 continue;
             }
@@ -89,8 +89,8 @@ impl Workbench {
                 rows.push(self.thought_row(index, &message.thinking, p, cx));
             }
             if !message.text.is_empty() {
-                rows.push(match message.role.as_str() {
-                    "user" => h_flex()
+                rows.push(match message.role {
+                    Role::User => h_flex()
                         .justify_end()
                         .child(
                             div()
@@ -105,19 +105,17 @@ impl Workbench {
                                 .child(message.text.clone()),
                         )
                         .into_any_element(),
-                    "notice" | "fallback" => {
-                        v_flex()
-                            .gap_1()
-                            .text_color(p.muted)
-                            .child(div().text_size(px(12.)).font_weight(semibold()).child(
-                                if message.role == "notice" { "Run stopped" } else { "Switched model" },
-                            ))
-                            .child(message.text.clone())
-                            .into_any_element()
-                    }
+                    Role::Notice | Role::Fallback => v_flex()
+                        .gap_1()
+                        .text_color(p.muted)
+                        .child(div().text_size(px(12.)).font_weight(semibold()).child(
+                            if message.role == Role::Notice { "Run stopped" } else { "Switched model" },
+                        ))
+                        .child(message.text.clone())
+                        .into_any_element(),
                     role => v_flex()
                         .gap_1p5()
-                        .when(role != "assistant", |m| {
+                        .when(role != Role::Assistant, |m| {
                             m.child(
                                 div()
                                     .text_size(px(12.))

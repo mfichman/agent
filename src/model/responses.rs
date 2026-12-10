@@ -1,6 +1,6 @@
 //! OpenAI Responses, also used by DeepSeek and Meta.
 use super::{add_thinking, arguments, content_text, ApiFormat, Completion};
-use crate::protocol::{Message, ToolCall, Usage};
+use crate::protocol::{Message, Role, ToolCall, Usage};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
@@ -12,7 +12,7 @@ impl ApiFormat for Format {
         for message in messages {
             if let Some(native) = message.native.as_ref().and_then(Value::as_array) {
                 input.extend(native.iter().cloned());
-            } else if message.role == "tool" {
+            } else if message.role == Role::Tool {
                 let output = match &message.image {
                     Some(image) => json!([
                         {"type":"input_text","text":message.text},
@@ -22,7 +22,7 @@ impl ApiFormat for Format {
                 };
                 input.push(json!({"type":"function_call_output","call_id":message.call_id,"output":output}));
             } else {
-                let role = if message.role == "thread" { "user" } else { &message.role };
+                let role = if message.role == Role::Thread { "user" } else { message.role.as_str() };
                 input.push(json!({"role":role,"content":message.text}));
             }
         }
@@ -38,7 +38,7 @@ impl ApiFormat for Format {
     fn parse(&self, value: &Value) -> Result<Completion> {
         let u = &value["usage"];
         let items = value["output"].as_array().context("Provider response has no output items")?;
-        let mut message = Message::text("assistant", "");
+        let mut message = Message::text(Role::Assistant, "");
         message.native = Some(json!(items));
         for item in items {
             match item["type"].as_str() {

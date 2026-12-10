@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::Effort;
 use serde_json::json;
 use std::{
     io::{Read, Write},
@@ -23,9 +24,9 @@ fn discovery_keeps_tool_models_with_their_limits_prices_and_reasoning() {
     assert_eq!(ember.rates.as_ref().unwrap().input, 100_000);
     assert_eq!(ember.long_context.as_ref().unwrap().threshold, 200_000);
     assert_eq!(ember.max_output_tokens, Some(524288));
-    assert_eq!(ember.native_level("max").as_deref(), Some("max"));
+    assert_eq!(ember.native_level(Effort::Max).as_deref(), Some("max"));
     let spark = found("muse-spark-1.2").unwrap();
-    assert_eq!(spark.native_level("max").as_deref(), Some("xhigh"));
+    assert_eq!(spark.native_level(Effort::Max).as_deref(), Some("xhigh"));
     assert!(spark.info().label.contains("price unknown"));
     for skipped in ["muse-image-1.0", "muse-voice-transcribe-1.0", "sam-3.1", "grok-4", "text-embedding-3"] {
         assert!(found(skipped).is_none(), "{skipped}");

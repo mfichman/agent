@@ -95,8 +95,8 @@ fn wait_for_thread(mut call: impl FnMut(Request) -> Result<Response>, id: i64) -
         let Response::Thread(view) = call(Request::Open { thread: id })? else {
             bail!("Expected thread");
         };
-        if view.thread.state != "running" {
-            assert_eq!(view.thread.state, "idle", "{:?}", view.messages);
+        if view.thread.state != ThreadState::Running {
+            assert_eq!(view.thread.state, ThreadState::Idle, "{:?}", view.messages);
             return Ok(view);
         }
         if Instant::now() > deadline {
@@ -237,15 +237,15 @@ fn remote_client_runs_a_task_and_retrieves_durable_results_without_paid_apis() -
     let Response::Thread(inbox) = client.call(&Request::Open { thread: recipient.thread.id })? else {
         bail!("Expected recipient inbox");
     };
-    assert_eq!(inbox.thread.state, "idle");
+    assert_eq!(inbox.thread.state, ThreadState::Idle);
     assert_eq!(inbox.messages.len(), 1);
-    assert_eq!(inbox.messages[0].role, "thread");
+    assert_eq!(inbox.messages[0].role, Role::Thread);
     assert!(matches!(
         client.call(&Request::Send { thread: recipient.thread.id, text: "Read your inbox".into() })?,
         Response::Ok
     ));
     let received = wait_for_thread(|request| client.call(&request), recipient.thread.id)?;
-    assert_eq!(received.messages.iter().filter(|m| m.role == "thread").count(), 1);
+    assert_eq!(received.messages.iter().filter(|m| m.role == Role::Thread).count(), 1);
     assert_eq!(received.usage.input, 100);
     assert_eq!(std::fs::read_to_string(project.path().join("result.txt"))?, "verified");
     assert_eq!(
@@ -264,7 +264,7 @@ fn remote_client_runs_a_task_and_retrieves_durable_results_without_paid_apis() -
     let Response::Thread(kept) = client.call(&Request::Open { thread: recipient.thread.id })? else {
         bail!("Expected recipient thread to survive deletion");
     };
-    assert_eq!(kept.messages.iter().filter(|m| m.role == "thread").count(), 1);
+    assert_eq!(kept.messages.iter().filter(|m| m.role == Role::Thread).count(), 1);
     let Response::Thread(anchor) =
         client.call(&Request::CreateThread { project: 1, title: "keep".into(), model: "fake".into() })?
     else {
@@ -301,7 +301,7 @@ fn agent_spawns_an_idle_thread_and_an_independent_run_with_an_attributed_handoff
         bail!("Expected parent thread");
     };
     let parent = parent.thread.id;
-    server.handle(Request::SetEffort { thread: parent, effort: "low".into() })?;
+    server.handle(Request::SetEffort { thread: parent, effort: Effort::Low })?;
     let user = "Start a thread to review the project and create three idle threads";
     server.handle(Request::Send { thread: parent, text: user.into() })?;
     let tool = |id, arguments: Value| json!({"id":id,"type":"function","function":{"name":"spawn_thread","arguments":arguments.to_string()}});
@@ -349,8 +349,8 @@ fn agent_spawns_an_idle_thread_and_an_independent_run_with_an_attributed_handoff
     assert_eq!(active["started"], true);
     let idle = idle["thread_id"].as_i64().unwrap();
     let active = active["thread_id"].as_i64().unwrap();
-    assert_eq!(open(&server, active)?.thread.state, "running");
-    assert_eq!(open(&server, idle)?.thread.state, "idle");
+    assert_eq!(open(&server, active)?.thread.state, ThreadState::Running);
+    assert_eq!(open(&server, idle)?.thread.state, ThreadState::Idle);
     assert!(open(&server, idle)?.messages.is_empty());
     http_completion(
         &mut worker_socket.expect("Expected a request from the delegated run"),
@@ -363,9 +363,9 @@ fn agent_spawns_an_idle_thread_and_an_independent_run_with_an_attributed_handoff
     http_completion(&mut socket, json!({"role":"assistant","content":"Review finished"}))?;
 
     let view = wait_for_thread(|request| server.handle(request), active)?;
-    assert_eq!(view.messages[0].role, "thread");
+    assert_eq!(view.messages[0].role, Role::Thread);
     assert!(view.messages[0].text.ends_with(handoff));
-    assert!(!view.messages.iter().any(|m| m.role == "user"));
+    assert!(!view.messages.iter().any(|m| m.role == Role::User));
     assert_eq!(view.messages.last().unwrap().text, "Review finished");
     let Response::Overview(overview) = server.handle(Request::List)? else {
         bail!("Expected overview");
@@ -376,7 +376,7 @@ fn agent_spawns_an_idle_thread_and_an_independent_run_with_an_attributed_handoff
         assert_eq!(info.title, title);
         assert_eq!(info.project, 1);
         assert_eq!(info.model, "fake");
-        assert_eq!(info.effort, "low");
+        assert_eq!(info.effort, Effort::Low);
     }
     Ok(())
 }
@@ -406,7 +406,7 @@ fn same_project_threads_can_run_concurrently_up_to_the_daemon_limit() -> Result<
             bail!("Expected new thread");
         };
         let id = view.thread.id;
-        server.handle(Request::SetEffort { thread: id, effort: "low".into() })?;
+        server.handle(Request::SetEffort { thread: id, effort: Effort::Low })?;
         threads.push(id);
     }
     let send = |thread| server.handle(Request::Send { thread, text: "Run the task".into() });
@@ -447,7 +447,7 @@ fn same_project_threads_can_run_concurrently_up_to_the_daemon_limit() -> Result<
     let (mut socket, request) = accept_completion(&api)?;
     assert_eq!(user_turns(&request), ["Run the task", "Second question"]);
     let view = open(&server, first)?;
-    assert_eq!(view.thread.state, "running");
+    assert_eq!(view.thread.state, ThreadState::Running);
     assert_eq!(view.messages.last().unwrap().text, "Second question");
     assert_eq!(view.queued.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["Third question"]);
     http_completion(&mut socket, json!({"role": "assistant", "content": "Second answer"}))?;
@@ -485,7 +485,7 @@ fn cancelled_run_pauses_its_queue_until_explicit_resume_even_after_restart() -> 
         bail!("Expected thread")
     };
     let thread = view.thread.id;
-    server.handle(Request::SetEffort { thread, effort: "low".into() })?;
+    server.handle(Request::SetEffort { thread, effort: Effort::Low })?;
     server.handle(Request::Send { thread, text: "Initial task".into() })?;
     let (mut socket, request) = accept_completion(&api)?;
     assert_eq!(user_turns(&request), ["Initial task"]);
@@ -495,8 +495,8 @@ fn cancelled_run_pauses_its_queue_until_explicit_resume_even_after_restart() -> 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let view = open(&server, thread)?;
-        if view.thread.state != "running" {
-            assert_eq!(view.thread.state, "stopped");
+        if view.thread.state != ThreadState::Running {
+            assert_eq!(view.thread.state, ThreadState::Stopped);
             assert_eq!(view.queued.len(), 1);
             assert_eq!(view.queued[0].text, "Saved follow-up");
             assert!(!view.messages.iter().any(|m| m.text == "Saved follow-up"));
@@ -509,7 +509,7 @@ fn cancelled_run_pauses_its_queue_until_explicit_resume_even_after_restart() -> 
     let server = Server::new(dir.path().into(), config)?;
     server.handle(Request::Send { thread, text: "Later follow-up".into() })?;
     let paused = open(&server, thread)?;
-    assert_eq!(paused.thread.state, "stopped");
+    assert_eq!(paused.thread.state, ThreadState::Stopped);
     assert_eq!(paused.queued.len(), 2);
     server.handle(Request::ResumeQueue { thread })?;
     for expected in

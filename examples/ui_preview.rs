@@ -14,8 +14,8 @@ fn info(name: &str, label: &str) -> ModelInfo {
     ModelInfo { name: name.into(), label: label.into() }
 }
 
-fn provider(name: &str, key_env: &str, source: &str) -> ProviderStatus {
-    ProviderStatus { name: name.into(), key_env: key_env.into(), source: source.into() }
+fn provider(name: &str, key_env: &str, source: ProviderSource) -> ProviderStatus {
+    ProviderStatus { name: name.into(), key_env: key_env.into(), source }
 }
 
 struct Fake {
@@ -30,17 +30,17 @@ impl Fake {
     fn new(mode: &str) -> Self {
         let running = mode == "running";
         let unread = mode == "unread";
-        let thread = |id, title: &str, state: &str| Thread {
+        let thread = |id, title: &str, state: ThreadState| Thread {
             id,
             project: if id < 5 { 1 } else { 2 },
             title: title.into(),
             model: "anthropic/claude-opus-5-5".into(),
-            effort: if id == 1 { "max" } else { DEFAULT_EFFORT }.into(),
-            state: state.into(),
+            effort: if id == 1 { Effort::Max } else { Effort::default() },
+            state,
             ..Thread::default()
         };
         let mut inspect = Message::text(
-            "assistant",
+            Role::Assistant,
             "I'll inspect the database, then give it the smallest useful structure.",
         );
         inspect.thinking = "The user wants memory to start empty. First check what the database holds now, then propose the smallest schema and let the agent extend it."
@@ -50,17 +50,17 @@ impl Fake {
             name: "memory_sql".into(),
             arguments: json!({"statements": ["SELECT name, sql FROM sqlite_schema"]}),
         });
-        let mut result = Message::text("tool", "{\"rows\": []}");
+        let mut result = Message::text(Role::Tool, "{\"rows\": []}");
         result.call_id = Some("schema".into());
         let mut messages = vec![
-            Message::text("user", "Start memory as an empty SQLite database. Let the agent decide how to organize it, including its own tables and indexes."),
+            Message::text(Role::User, "Start memory as an empty SQLite database. Let the agent decide how to organize it, including its own tables and indexes."),
             inspect,
             result,
-            Message::text("assistant", "The database starts with **no tables**. I can create and change its schema with `memory_sql`:\n\n```sql\nCREATE TABLE notes(topic TEXT PRIMARY KEY, body TEXT);\n```\n\n- Memory is shared by every thread in every project.\n- Conversation history and usage stay in the separate application database."),
-            Message::text("user", "Now add a model selector for each thread."),
+            Message::text(Role::Assistant, "The database starts with **no tables**. I can create and change its schema with `memory_sql`:\n\n```sql\nCREATE TABLE notes(topic TEXT PRIMARY KEY, body TEXT);\n```\n\n- Memory is shared by every thread in every project.\n- Conversation history and usage stay in the separate application database."),
+            Message::text(Role::User, "Now add a model selector for each thread."),
         ];
         if running {
-            let mut working = Message::text("assistant", "");
+            let mut working = Message::text(Role::Assistant, "");
             working.calls.push(ToolCall {
                 id: "search".into(),
                 name: "search".into(),
@@ -75,21 +75,21 @@ impl Fake {
                     info("anthropic/claude-sonnet-5-5", "Anthropic / Claude Sonnet 5.5"),
                 ],
                 providers: vec![
-                    provider("OpenAI", "OPENAI_API_KEY", ""),
-                    provider("Anthropic", "ANTHROPIC_API_KEY", "saved"),
-                    provider("Google", "GEMINI_API_KEY", ""),
+                    provider("OpenAI", "OPENAI_API_KEY", ProviderSource::None),
+                    provider("Anthropic", "ANTHROPIC_API_KEY", ProviderSource::Saved),
+                    provider("Google", "GEMINI_API_KEY", ProviderSource::None),
                 ],
                 projects: vec![
                     Project { id: 1, name: "agent".into(), path: "D:/Code/agent".into() },
                     Project { id: 2, name: "website".into(), path: "D:/Code/Website".into() },
                 ],
                 threads: vec![
-                    thread(1, "Agent-owned memory", if running { "running" } else { "idle" }),
-                    thread(2, "Automatic model discovery", if unread { "running" } else { "idle" }),
-                    thread(3, "Native iOS client", "idle"),
-                    thread(4, "Why does the TLS handshake fail on Linux?", "idle"),
-                    thread(5, "Move the blog to static pages", "idle"),
-                    thread(6, "Fix the broken RSS feed", "idle"),
+                    thread(1, "Agent-owned memory", if running { ThreadState::Running } else { ThreadState::Idle }),
+                    thread(2, "Automatic model discovery", if unread { ThreadState::Running } else { ThreadState::Idle }),
+                    thread(3, "Native iOS client", ThreadState::Idle),
+                    thread(4, "Why does the TLS handshake fail on Linux?", ThreadState::Idle),
+                    thread(5, "Move the blog to static pages", ThreadState::Idle),
+                    thread(6, "Fix the broken RSS feed", ThreadState::Idle),
                 ],
             },
             messages: HashMap::from([(1, messages)]),
@@ -119,8 +119,8 @@ impl Agent for Fake {
         if self.finish_at.is_some_and(|at| Instant::now() >= at) {
             self.finish_at = None;
             if let Some(thread) = self.overview.threads.iter_mut().find(|t| t.id == 2) {
-                thread.state = "idle".into();
-                self.messages.insert(2, vec![Message::text("assistant", "Model discovery is done.")]);
+                thread.state = ThreadState::Idle;
+                self.messages.insert(2, vec![Message::text(Role::Assistant, "Model discovery is done.")]);
             }
         }
         Ok(match request {
@@ -133,7 +133,7 @@ impl Agent for Fake {
                 Response::Ok
             }
             Request::DeleteProject { project } => {
-                if self.overview.threads.iter().any(|t| t.project == *project && t.state == "running") {
+                if self.overview.threads.iter().any(|t| t.project == *project && t.state == ThreadState::Running) {
                     return Ok(Response::Error("Stop the running chat before deleting this project".into()));
                 }
                 self.overview.projects.retain(|p| p.id != *project);
@@ -157,15 +157,15 @@ impl Agent for Fake {
                         project: *project,
                         title: title.clone(),
                         model: model.clone(),
-                        effort: DEFAULT_EFFORT.into(),
-                        state: "idle".into(),
+                        effort: Effort::default(),
+                        state: ThreadState::Idle,
                         ..Thread::default()
                     },
                 );
                 self.view(id)
             }
             Request::DeleteThread { thread } => {
-                if self.overview.threads.iter().any(|t| t.id == *thread && t.state == "running") {
+                if self.overview.threads.iter().any(|t| t.id == *thread && t.state == ThreadState::Running) {
                     return Ok(Response::Error("Stop the thread before deleting it".into()));
                 }
                 self.overview.threads.retain(|t| t.id != *thread);
@@ -179,7 +179,7 @@ impl Agent for Fake {
                 };
                 let mut ids = std::collections::HashSet::new();
                 for thread in below {
-                    if thread.state == "running" {
+                    if thread.state == ThreadState::Running {
                         return Ok(Response::Error(
                             "Stop the running threads below before deleting them".into(),
                         ));
@@ -216,35 +216,35 @@ impl Agent for Fake {
             }
             Request::SetEffort { thread, effort } => {
                 if let Some(t) = self.overview.threads.iter_mut().find(|t| t.id == *thread) {
-                    t.effort = effort.clone();
+                    t.effort = *effort;
                 }
                 self.view(*thread)
             }
             Request::SetKey { key_env, key } => {
                 for provider in &mut self.overview.providers {
                     if provider.key_env == *key_env {
-                        provider.source = if key.is_empty() { "" } else { "saved" }.into();
+                        provider.source = if key.is_empty() { ProviderSource::None } else { ProviderSource::Saved };
                     }
                 }
                 Response::Ok
             }
             Request::Send { thread, text } => {
                 let queued = self.queued.entry(*thread).or_default();
-                if self.overview.threads.iter().any(|t| t.id == *thread && t.state == "running")
+                if self.overview.threads.iter().any(|t| t.id == *thread && t.state == ThreadState::Running)
                     || !queued.is_empty()
                 {
                     queued.push(QueuedMessage { id: self.next_queued_id, text: text.clone() });
                     self.next_queued_id += 1;
                 } else {
                     let messages = self.messages.entry(*thread).or_default();
-                    messages.push(Message::text("user", text.clone()));
-                    messages.push(Message::text("assistant", "This preview has no model behind it."));
+                    messages.push(Message::text(Role::User, text.clone()));
+                    messages.push(Message::text(Role::Assistant, "This preview has no model behind it."));
                 }
                 Response::Ok
             }
             Request::Cancel { thread } => {
                 if let Some(t) = self.overview.threads.iter_mut().find(|t| t.id == *thread) {
-                    t.state = "stopped".into();
+                    t.state = ThreadState::Stopped;
                 }
                 Response::Ok
             }
@@ -255,11 +255,11 @@ impl Agent for Fake {
             Request::ResumeQueue { thread } => {
                 let messages = self.messages.entry(*thread).or_default();
                 for queued in self.queued.remove(thread).unwrap_or_default() {
-                    messages.push(Message::text("user", queued.text));
-                    messages.push(Message::text("assistant", "This preview has no model behind it."));
+                    messages.push(Message::text(Role::User, queued.text));
+                    messages.push(Message::text(Role::Assistant, "This preview has no model behind it."));
                 }
                 if let Some(t) = self.overview.threads.iter_mut().find(|t| t.id == *thread) {
-                    t.state = "idle".into();
+                    t.state = ThreadState::Idle;
                 }
                 Response::Ok
             }
@@ -307,3 +307,4 @@ fn main() -> Result<()> {
         Ok(Box::new(Prompting(Fake::new(&mode), request)))
     })
 }
+
