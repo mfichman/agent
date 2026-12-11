@@ -31,7 +31,7 @@ impl Workbench {
                     Button::new("toggle-mobile-sidebar")
                         .icon(if self.mobile_sidebar_open { IconName::Close } else { IconName::Menu })
                         .ghost()
-                        .size(px(40.))
+                        .size(px(44.))
                         .tooltip(label)
                         .accessibility_label(label)
                         .disabled(self.adding_project)
@@ -77,7 +77,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let control = |id, icon, label| {
-            Button::new(id).icon(icon).ghost().small().tooltip(label).accessibility_label(label)
+            Button::new(id).icon(icon).ghost().tooltip(label).accessibility_label(label)
         };
         let workbench = cx.weak_entity();
         let thread_disabled = self.project.is_none() || self.navigating() || self.overview.models.is_empty();
