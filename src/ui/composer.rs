@@ -21,16 +21,15 @@ impl Workbench {
             "Executable  {:?}\nDirectory   {:?}\nTimeout     {} s\nArguments   {:?}",
             command.program, command.directory, command.timeout_secs, command.args
         );
-        let mobile = mobile_layout(window);
         let deny = Button::new(("deny-run", id))
             .label("Deny")
             .outline()
-            .when(!mobile, |button| button.small())
+            .small()
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.decide_run(id, false, cx)));
         let approve = Button::new(("approve-run", id))
             .label("Run once")
             .primary()
-            .when(!mobile, |button| button.small())
+            .small()
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.decide_run(id, true, cx)));
         Some(
             div().flex_none().border_t_1().border_color(p.signal).bg(p.raised).px_4().py_3().child(
@@ -65,12 +64,7 @@ impl Workbench {
         )
     }
 
-    pub(super) fn question_panel(
-        &self,
-        p: &Palette,
-        mobile: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    pub(super) fn question_panel(&self, p: &Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let question = self.questions.front()?;
         let answer = self.answer.read(cx).value();
         let choices: Vec<_> = question
@@ -81,7 +75,7 @@ impl Workbench {
                 let value = choice.clone();
                 h_flex()
                     .id(("choice", index))
-                    .h(px(if mobile { 40. } else { 32. }))
+                    .h(px(32.))
                     .px_3()
                     .rounded(px(8.))
                     .border_1()
@@ -95,17 +89,15 @@ impl Workbench {
                     }))
             })
             .collect();
-        let dismiss = Button::new("dismiss")
-            .label("Dismiss")
-            .outline()
-            .when(!mobile, |button| button.small())
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+        let dismiss = Button::new("dismiss").label("Dismiss").outline().small().on_click(cx.listener(
+            |this, _: &ClickEvent, window, cx| {
                 this.answer(ClientResponse::Error("User dismissed the question".into()), window, cx)
-            }));
+            },
+        ));
         let submit = Button::new("answer")
             .label("Answer")
             .primary()
-            .when(!mobile, |button| button.small())
+            .small()
             .disabled(answer.trim().is_empty())
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 let answer = this.answer.read(cx).value().to_string();
@@ -129,25 +121,22 @@ impl Workbench {
                 ))
                 .child(question.text.clone())
                 .children(choices)
-                .child(Input::new(&self.answer).when(!mobile, |input| input.small()))
+                .child(Input::new(&self.answer).small())
                 .child(h_flex().gap_2().justify_end().child(dismiss).child(submit)),
         )
     }
 
-    pub(super) fn queue_panel(&self, p: &Palette, mobile: bool, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    pub(super) fn queue_panel(&self, p: &Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let view = self.current.as_ref().filter(|view| !view.queued.is_empty())?;
         let thread = view.thread.id;
         let running = self.running();
         let title = if running { "Queued messages" } else { "Queue paused" };
-        let resume = Button::new("resume-queue")
-            .label("Resume queue")
-            .outline()
-            .xsmall()
-            .when(mobile, |button| button.small())
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        let resume = Button::new("resume-queue").label("Resume queue").outline().xsmall().on_click(
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.status = "Ready".into();
                 this.request(Request::ResumeQueue { thread }, cx);
-            }));
+            }),
+        );
         Some(
             v_flex().gap_1().pb_4().child(
                 v_flex()
@@ -186,7 +175,6 @@ impl Workbench {
                                     .tooltip("Remove queued message")
                                     .ghost()
                                     .xsmall()
-                                    .when(mobile, |button| button.small())
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.status = "Ready".into();
                                         this.request(
@@ -225,12 +213,11 @@ impl Workbench {
             }),
         );
         let models = Select::new(&self.models)
-            .when(!mobile, |select| select.small())
+            .small()
             .placeholder("Model")
             .disabled(running || self.opening || self.overview.projects.is_empty());
-        let efforts = Select::new(&self.efforts)
-            .when(!mobile, |select| select.small())
-            .disabled(running || self.opening || self.current.is_none());
+        let efforts =
+            Select::new(&self.efforts).small().disabled(running || self.opening || self.current.is_none());
         let radius = px(16.);
         let composer = v_flex()
             .overflow_hidden()
@@ -258,12 +245,10 @@ impl Workbench {
                             .when(!mobile, |field| field.w(px(260.)))
                             .child(models),
                     )
-                    .child(div().w(px(if mobile { 120. } else { 170. })).child(efforts))
+                    .child(div().w(px(if mobile { 110. } else { 170. })).child(efforts))
                     .when(!mobile, |row| row.child(div().flex_1()))
-                    .when(running, |row| {
-                        row.child(stop.outline().rounded(px(15.)).when(!mobile, |b| b.small()))
-                    })
-                    .child(send.primary().rounded(px(15.)).when(!mobile, |b| b.small())),
+                    .when(running, |row| row.child(stop.outline().rounded(px(15.)).small()))
+                    .child(send.primary().rounded(px(15.)).small()),
             );
         // Overlay the sweep outside the composer's overflow mask so it can cover the border itself.
         div().relative().child(composer).when(running, |frame| frame.child(composer_sweep(radius, p.signal)))

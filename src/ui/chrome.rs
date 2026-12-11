@@ -31,7 +31,7 @@ impl Workbench {
                     Button::new("toggle-mobile-sidebar")
                         .icon(if self.mobile_sidebar_open { IconName::Close } else { IconName::Menu })
                         .ghost()
-                        .size(px(44.))
+                        .size(px(40.))
                         .tooltip(label)
                         .accessibility_label(label)
                         .disabled(self.adding_project)
@@ -67,23 +67,17 @@ impl Workbench {
         } else {
             bar.bg(linear_gradient(90., linear_color_stop(p.rail, 0.), linear_color_stop(p.canvas, 1.)))
         };
-        bar.child(brand).when(self.connected, |bar| bar.child(self.title_actions(p, end_divider, mobile, cx)))
+        bar.child(brand).when(self.connected, |bar| bar.child(self.title_actions(p, end_divider, cx)))
     }
 
     pub(super) fn title_actions(
         &self,
         p: &Palette,
         end_divider: bool,
-        mobile: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let control = |id, icon, label| {
-            Button::new(id)
-                .icon(icon)
-                .ghost()
-                .when(!mobile, |button| button.small())
-                .tooltip(label)
-                .accessibility_label(label)
+            Button::new(id).icon(icon).ghost().small().tooltip(label).accessibility_label(label)
         };
         let workbench = cx.weak_entity();
         let thread_disabled = self.project.is_none() || self.navigating() || self.overview.models.is_empty();
@@ -129,21 +123,15 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn connect_screen(
-        &self,
-        p: &Palette,
-        mobile: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let connect =
-            Button::new("connect").label("Connect").primary().when(mobile, |button| button.large()).on_click(
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    let profile = this.profile.read(cx).value().to_string();
-                    (this.actions)(Action::Connect(profile));
-                    this.status = "Connecting".into();
-                    cx.notify();
-                }),
-            );
+    pub(super) fn connect_screen(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let connect = Button::new("connect").label("Connect").primary().on_click(cx.listener(
+            |this, _: &ClickEvent, _, cx| {
+                let profile = this.profile.read(cx).value().to_string();
+                (this.actions)(Action::Connect(profile));
+                this.status = "Connecting".into();
+                cx.notify();
+            },
+        ));
         v_flex().size_full().items_center().justify_center().p_6().child(
             v_flex()
                 .w_full()
@@ -220,7 +208,7 @@ impl Workbench {
             .h_full()
             .flex_1()
             .min_w_0()
-            .child(self.project_tabs(p, mobile_layout(window), cx))
+            .child(self.project_tabs(p, cx))
             .child(self.conversation(p, window, cx));
         if mobile_layout(window) {
             let drawer_width = px(280.).min((window.viewport_size().width - px(48.)).max(px(0.)));
@@ -255,7 +243,7 @@ impl Workbench {
                                 .occlude()
                                 .border_r_1()
                                 .border_color(p.line)
-                                .child(self.sidebar(drawer_width, p, true, cx)),
+                                .child(self.sidebar(drawer_width, p, cx)),
                         )
                 })
                 .into_any_element();
@@ -264,7 +252,7 @@ impl Workbench {
         h_flex()
             .relative()
             .size_full()
-            .child(self.sidebar(sidebar_width, p, false, cx))
+            .child(self.sidebar(sidebar_width, p, cx))
             .child(conversation)
             // Put the divider on the conversation's first pixel, where the first selected
             // tab already draws its left edge. That way the two lines don't sit side by side.
@@ -282,11 +270,11 @@ impl Workbench {
             .into_any_element()
     }
 
-    pub(super) fn project_tabs(&self, p: &Palette, mobile: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn project_tabs(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.overview.projects.iter().position(|project| Some(project.id) == self.project);
         let projects: Vec<_> = self.overview.projects.iter().map(|project| project.id).collect();
         let workbench = cx.weak_entity();
-        let tab_height = px(if mobile { 38. } else { 32. });
+        let tab_height = px(32.);
         let marker_width = px(10.);
         // Tab adds a 1px border, a 4px gap and 12px of label padding. Center the 6px
         // dot between the outer edge and the label, relative to the prefix's own start.
@@ -351,13 +339,7 @@ impl Workbench {
             }))
     }
 
-    pub(super) fn sidebar(
-        &self,
-        width: Pixels,
-        p: &Palette,
-        mobile: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    pub(super) fn sidebar(&self, width: Pixels, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.current.as_ref().map(|view| view.thread.id);
         let workbench = cx.weak_entity();
         let mut rows = self.overview.threads.iter().filter(|t| Some(t.project) == self.project).peekable();
@@ -382,7 +364,7 @@ impl Workbench {
                     .when_some(status, |row, (_, label)| {
                         row.aria_label(format!("{} ({label})", thread.title))
                     })
-                    .h(px(if mobile { 38. } else { 30. }))
+                    .h(px(30.))
                     .pl(px(6.))
                     .pr_2p5()
                     .gap_1()

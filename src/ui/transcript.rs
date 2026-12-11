@@ -8,7 +8,6 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mobile = mobile_layout(window);
         // Messages and composer share one reading column, at most 760px wide.
         let column = |content: gpui::Div| content.w_full().max_w(px(760.)).mx_auto().px_4();
         let messages = self.current.as_ref().map(|view| view.messages.as_slice()).unwrap_or_default();
@@ -34,7 +33,7 @@ impl Workbench {
                 }))
                 .child(div().text_color(p.muted).child(hint))
         } else {
-            column(v_flex()).py_7().gap(px(22.)).children(self.message_rows(messages, mobile, p, cx))
+            column(v_flex()).py_7().gap(px(22.)).children(self.message_rows(messages, p, cx))
         };
         v_flex()
             .flex_1()
@@ -48,13 +47,13 @@ impl Workbench {
                     .overflow_y_scroll()
                     .track_scroll(&self.transcript)
                     .child(transcript)
-                    .children(self.queue_panel(p, mobile, cx).map(column)),
+                    .children(self.queue_panel(p, cx).map(column)),
             )
             .child(
                 column(v_flex())
                     .pb_2p5()
                     .gap_2()
-                    .children(self.question_panel(p, mobile, cx))
+                    .children(self.question_panel(p, cx))
                     .child(self.composer_box(p, window, cx))
                     .child(self.status_line(p)),
             )
@@ -63,7 +62,6 @@ impl Workbench {
     pub(super) fn message_rows(
         &self,
         messages: &[Message],
-        mobile: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
@@ -83,12 +81,12 @@ impl Workbench {
                 hide_tools = false;
             }
             if message.role == Role::Thought {
-                rows.push(self.thought_row(index, &message.text, mobile, p, cx));
+                rows.push(self.thought_row(index, &message.text, p, cx));
                 continue;
             }
             // A summary of the model's own reasoning shows the same way, before what it wrote.
             if !message.thinking.is_empty() {
-                rows.push(self.thought_row(index, &message.thinking, mobile, p, cx));
+                rows.push(self.thought_row(index, &message.thinking, p, cx));
             }
             if !message.text.is_empty() {
                 rows.push(match message.role {
@@ -131,7 +129,7 @@ impl Workbench {
                 });
             }
             if let Some((_, count)) = groups.next_if(|&(first, _)| first == index) {
-                let (open, summary) = self.disclosure(Disclosure::ToolGroup(index), mobile, p, cx);
+                let (open, summary) = self.disclosure(Disclosure::ToolGroup(index), p, cx);
                 let label = format!("{count} tool {}", if count == 1 { "run" } else { "runs" });
                 rows.push(summary.child(div().text_size(px(13.)).child(label)).into_any_element());
                 hide_tools = !open;
@@ -139,7 +137,7 @@ impl Workbench {
             // On expansion, put each call back where it originally appeared in the conversation.
             if !hide_tools {
                 for call in &message.calls {
-                    rows.push(self.tool_row(call, results.get(&call.id).map(|t| t.as_str()), mobile, p, cx));
+                    rows.push(self.tool_row(call, results.get(&call.id).map(|t| t.as_str()), p, cx));
                 }
             }
         }
@@ -217,7 +215,6 @@ impl Workbench {
     pub(super) fn disclosure(
         &self,
         section: Disclosure,
-        mobile: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> (bool, gpui::Stateful<gpui::Div>) {
@@ -229,7 +226,7 @@ impl Workbench {
         };
         let summary = h_flex()
             .id(id)
-            .h(px(if mobile { 32. } else { 24. }))
+            .h(px(24.))
             .gap_2()
             .cursor_pointer()
             .text_color(p.muted)
@@ -250,11 +247,10 @@ impl Workbench {
         &self,
         index: usize,
         text: &str,
-        mobile: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let (open, summary) = self.disclosure(Disclosure::Thought(index), mobile, p, cx);
+        let (open, summary) = self.disclosure(Disclosure::Thought(index), p, cx);
         v_flex()
             .gap_1p5()
             .child(summary.child(div().text_size(px(13.)).child("Thought")))
@@ -272,7 +268,6 @@ impl Workbench {
         &self,
         call: &ToolCall,
         result: Option<&str>,
-        mobile: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -282,7 +277,7 @@ impl Workbench {
             None => ("running", p.signal),
         };
         let mono = cx.theme().mono_font_family.clone();
-        let (open, summary) = self.disclosure(Disclosure::Tool(call.id.clone()), mobile, p, cx);
+        let (open, summary) = self.disclosure(Disclosure::Tool(call.id.clone()), p, cx);
         let summary = summary
             .child(div().font_family(mono.clone()).text_size(px(13.)).child(call.name.clone()))
             .child(div().text_size(px(12.)).text_color(color).child(status));

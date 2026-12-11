@@ -2,7 +2,7 @@
 use super::*;
 
 impl Workbench {
-    pub(super) fn settings(&self, p: &Palette, mobile: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn settings(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.overview.providers.iter().filter_map(|provider| {
             let field = self.keys.get(&provider.key_env)?.clone();
             let key_env = provider.key_env.clone();
@@ -15,7 +15,7 @@ impl Workbench {
             let save = Button::new(SharedString::from(format!("save-{key_env}")))
                 .label(if provider.source == ProviderSource::None { "Save" } else { "Replace" })
                 .primary()
-                .when(!mobile, |button| button.small())
+                .small()
                 .disabled(field.read(cx).value().trim().is_empty())
                 .on_click(cx.listener({
                     let (field, key_env, name) = (field.clone(), key_env.clone(), provider.name.clone());
@@ -31,7 +31,7 @@ impl Workbench {
                 Button::new(SharedString::from(format!("remove-{key_env}")))
                     .label("Remove")
                     .ghost()
-                    .when(!mobile, |button| button.small())
+                    .small()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.status = format!("Removed the {name} key");
                         this.request(Request::SetKey { key_env: key_env.clone(), key: String::new() }, cx);
@@ -62,11 +62,7 @@ impl Workbench {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&field).mask_toggle().when(mobile, |input| input.large()),
-                                ),
-                            )
+                            .child(div().flex_1().min_w_0().child(Input::new(&field).mask_toggle()))
                             .child(h_flex().flex_none().gap_1().child(save).children(remove)),
                     ),
             )
@@ -74,7 +70,7 @@ impl Workbench {
         let close = Button::new("close-settings")
             .icon(IconName::Close)
             .ghost()
-            .when(!mobile, |button| button.small())
+            .small()
             .tooltip("Close settings")
             .accessibility_label("Close settings")
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_settings(window, cx)));
