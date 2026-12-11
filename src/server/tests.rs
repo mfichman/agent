@@ -71,6 +71,8 @@ fn chats_offer_cached_models_whose_provider_has_a_key() -> Result<()> {
     let Response::Overview(overview) = server.handle(Request::List)? else { bail!("Expected overview") };
     assert_eq!(overview.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["mistral/test"]);
     assert!(overview.providers.iter().any(|p| p.name == "Mistral" && p.source == ProviderSource::Saved));
+    assert_eq!(overview.app_version, crate::APP_VERSION);
+    assert_eq!(overview.commit_sha, crate::COMMIT_SHA);
     assert!(server.handle(Request::SetKey { key_env: "NOT_A_PROVIDER".into(), key: "x".into() }).is_err());
 
     let mut store = Store::open(dir.path())?;

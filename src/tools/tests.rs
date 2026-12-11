@@ -1,6 +1,9 @@
 use super::*;
 use super::{fs, process};
-use crate::store::SqliteMemory;
+use crate::{
+    protocol::{Capability, ClientResponse},
+    store::SqliteMemory,
+};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -631,6 +634,22 @@ fn learned_approvals_skip_prompts_and_denials_are_not_learned() -> Result<()> {
         responder.join().unwrap();
         outcome
     })?;
+    Ok(())
+}
+
+#[test]
+fn process_exit_does_not_wait_for_the_deadline() -> Result<()> {
+    #[cfg(windows)]
+    let (program, args) = ("cmd", ["/D", "/C", "exit 7"].map(String::from).to_vec());
+    #[cfg(not(windows))]
+    let (program, args) = ("sh", ["-c", "exit 7"].map(String::from).to_vec());
+    let dir = tempfile::tempdir()?;
+    let start = Instant::now();
+    let output = process::run(dir.path(), program, &args, 8, &CancelToken::new())?;
+    let output: Value = serde_json::from_str(&output)?;
+    assert_eq!(output["exit_code"], 7);
+    assert_eq!(output["stopped"], false);
+    assert!(start.elapsed() < Duration::from_secs(4), "exited command waited for its deadline");
     Ok(())
 }
 

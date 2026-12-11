@@ -24,7 +24,8 @@ mod state;
 mod transcript;
 
 use state::{
-    active_project, completed_tool_groups, cost, effort_label, grouped, project_chat, DeleteTarget,
+    active_project, completed_tool_groups, cost, effort_label, grouped, project_chat, version_stamp,
+    DeleteTarget,
     ThreadActivity, ThreadDot,
 };
 

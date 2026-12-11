@@ -102,6 +102,9 @@ impl Workbench {
                         .children(rows)
                         .child(
                             div().pt_3().text_size(px(12.)).text_color(p.muted).child(self.status.clone()),
+                        )
+                        .child(
+                            div().pt_2().text_size(px(12.)).text_color(p.muted).child(version_stamp(&self.overview)),
                         ),
                 ),
             )

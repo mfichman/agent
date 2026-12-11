@@ -54,6 +54,20 @@ pub(super) fn project_chat(overview: &Overview, project: i64, last_chat: Option<
     chats.clone().find(|thread| Some(thread.id) == last_chat).or_else(|| chats.next()).map(|thread| thread.id)
 }
 
+/// The daemon's build stamp for Settings, e.g. `Version 0.1.0 · commit <sha>`.
+/// Falls back to this client's own build for any part the daemon did not report
+/// (a daemon that predates reporting, or the offline preview), and omits the
+/// commit when neither side knows one.
+pub(super) fn version_stamp(overview: &Overview) -> String {
+    let version = if overview.app_version.is_empty() { crate::APP_VERSION } else { &overview.app_version };
+    let commit = if overview.commit_sha.is_empty() { crate::COMMIT_SHA } else { &overview.commit_sha };
+    if commit == "unknown" {
+        format!("Version {version}")
+    } else {
+        format!("Version {version} · commit {commit}")
+    }
+}
+
 /// How a thinking level reads in the composer.
 pub(super) fn effort_label(effort: Effort) -> &'static str {
     ["Low thinking", "Medium thinking", "High thinking", "Max thinking"][effort as usize]

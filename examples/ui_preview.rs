@@ -70,6 +70,8 @@ impl Fake {
         }
         Self {
             overview: Overview {
+                app_version: ::agent::APP_VERSION.into(),
+                commit_sha: ::agent::COMMIT_SHA.into(),
                 models: vec![
                     info("anthropic/claude-opus-5-5", "Anthropic / Claude Opus 5.5"),
                     info("anthropic/claude-sonnet-5-5", "Anthropic / Claude Sonnet 5.5"),

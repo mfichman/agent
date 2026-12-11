@@ -1,13 +1,13 @@
 //! Running a reviewed command: scrubbed environment, bounded pipes, deadline.
 use crate::CancelToken;
 use anyhow::{Context, Result};
-use command_group::CommandGroup;
+use command_group::{CommandGroup, GroupChild};
 use serde_json::json;
 use std::{
     io::Read,
     path::Path,
-    process::{Command, ExitStatus, Stdio},
-    sync::{mpsc, Arc, Condvar, Mutex},
+    process::{Command, Stdio},
+    sync::mpsc::RecvTimeoutError,
     thread,
     time::{Duration, Instant},
 };
@@ -44,6 +44,22 @@ fn scrub_child_env(command: &mut Command) {
     }
 }
 
+#[cfg(windows)]
+fn interrupter(child: &mut GroupChild) -> Result<impl FnOnce() -> bool + Send> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+
+    // The watcher needs its own process handle while the main thread owns the group.
+    let process = child.inner().as_handle().try_clone_to_owned()?;
+    Ok(move || unsafe { TerminateProcess(process.as_raw_handle(), 1) != 0 })
+}
+
+#[cfg(unix)]
+fn interrupter(child: &mut GroupChild) -> Result<impl FnOnce() -> bool + Send> {
+    let group = i32::try_from(child.id())?;
+    Ok(move || unsafe { libc::killpg(group, libc::SIGKILL) == 0 })
+}
+
 pub(super) fn run(
     root: &Path,
     program: &str,
@@ -54,76 +70,32 @@ pub(super) fn run(
     let mut command = Command::new(program);
     scrub_child_env(&mut command);
     command.args(args).current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut group = command.group();
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command.group_spawn().with_context(|| format!("Starting {program}"))?;
+    group.creation_flags(0x08000000).kill_on_drop(true); // CREATE_NO_WINDOW
+    let mut child = group.spawn().with_context(|| format!("Starting {program}"))?;
+    let interrupt = interrupter(&mut child).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.inner().wait();
+    })?;
     let stdout = drain(child.inner().stdout.take().context("No stdout pipe")?);
     let stderr = drain(child.inner().stderr.take().context("No stderr pipe")?);
     let deadline = Instant::now() + Duration::from_secs(timeout);
-    // A waiter thread blocks in `wait()` until the child exits; a watcher thread
-    // blocks on the cancellation channel and, on cancel (or when the waiter
-    // reaches the deadline), kills the group and wakes the waiter to reap it.
-    // The calling thread blocks on the status channel. No timed polling loop.
-    struct Shared {
-        child: command_group::GroupChild,
-        stopped: bool,
-    }
-    let shared = Arc::new(Mutex::new(Shared { child, stopped: false }));
-    let woken = Arc::new(Condvar::new());
-    let (sender, status_rx) = mpsc::channel::<std::result::Result<(ExitStatus, bool), std::io::Error>>();
-    {
-        let shared = Arc::clone(&shared);
-        let woken = Arc::clone(&woken);
-        thread::spawn(move || {
-            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-            let result = loop {
-                match shared.child.try_wait() {
-                    Ok(Some(status)) => break Ok((status, shared.stopped)),
-                    Ok(None) => {}
-                    Err(error) => break Err(error),
-                }
-                if !shared.stopped && deadline.saturating_duration_since(Instant::now()).is_zero() {
-                    shared.stopped = true;
-                }
-                if shared.stopped {
-                    let _ = shared.child.kill();
-                    break shared.child.wait().map(|status| (status, true));
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                shared = match woken.wait_timeout(shared, remaining) {
-                    Ok((guard, _)) => guard,
-                    Err(poison) => poison.into_inner().0,
-                };
-            };
-            let _ = sender.send(result);
-        });
-    }
     let (subscription, fired) = cancelled.subscribe();
-    {
-        let shared = Arc::clone(&shared);
-        let woken = Arc::clone(&woken);
-        thread::spawn(move || {
-            // Fires at once if already cancelled; closes when unsubscribed below.
-            if fired.recv().is_ok() {
-                let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-                if !shared.stopped {
-                    shared.stopped = true;
-                    let _ = shared.child.kill();
-                }
-                woken.notify_all();
+    let (status, stopped) = thread::scope(|scope| {
+        let watcher = scope.spawn(move || {
+            match fired.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Err(RecvTimeoutError::Disconnected) => false,
+                Ok(()) | Err(RecvTimeoutError::Timeout) => interrupt(),
             }
         });
-    }
-    let grace = deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(30);
-    let (status, stopped) =
-        status_rx.recv_timeout(grace).context("Waiting for the process ended")??;
-    cancelled.unsubscribe(subscription);
-    {
-        let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = shared.child.kill();
-    }
+        let status = child.inner().wait();
+        // Close the channel on normal exit so the watcher can return before the deadline.
+        cancelled.unsubscribe(subscription);
+        (status, watcher.join().unwrap())
+    });
+    // Descendants may still hold the output pipes open after the leader exits.
+    let _ = child.kill();
+    let status = status?;
     Ok(json!({"exit_code":status.code(),"stopped":stopped,"stdout":stdout.join().unwrap_or_default(),"stderr":stderr.join().unwrap_or_default()}).to_string())
 }

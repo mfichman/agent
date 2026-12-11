@@ -201,6 +201,8 @@ impl Server {
                     projects: store.projects()?,
                     threads: store.threads()?,
                     providers,
+                    app_version: crate::APP_VERSION.into(),
+                    commit_sha: crate::COMMIT_SHA.into(),
                 }))
             }
             Request::SetKey { key_env, key } => {
@@ -321,48 +323,55 @@ impl Server {
         let (queued, events) = mpsc::sync_channel(64);
         let (generation, snapshot) = self
             .clients
-            .subscribe(ClientInfo { id: device.clone(), name, platform, capabilities }, queued.clone())?;
-        let _ = queued.send(ServerEvent::Snapshot(snapshot));
-        let _ = queued.send(ServerEvent::Changed);
-        'stream: loop {
-            // Drain every pending push before waiting on the socket again.
-            loop {
-                match events.try_recv() {
-                    Ok(ServerEvent::Replaced) => {
-                        let packet = wire::encode(&Packet { version: VERSION, body: ServerEvent::Replaced })?;
-                        let _ = ws.send(tungstenite::Message::Binary(packet.into()));
-                        break 'stream;
+            .subscribe(ClientInfo { id: device.clone(), name, platform, capabilities }, queued)?;
+        let result = (|| {
+            // Send the initial snapshot before any pushes queued after registration.
+            for event in [ServerEvent::Snapshot(snapshot), ServerEvent::Changed] {
+                let packet = wire::encode(&Packet { version: VERSION, body: event })?;
+                ws.send(tungstenite::Message::Binary(packet.into()))?;
+            }
+            'stream: loop {
+                // Drain every pending push before waiting on the socket again.
+                loop {
+                    match events.try_recv() {
+                        Ok(ServerEvent::Replaced) => {
+                            let packet =
+                                wire::encode(&Packet { version: VERSION, body: ServerEvent::Replaced })?;
+                            let _ = ws.send(tungstenite::Message::Binary(packet.into()));
+                            break 'stream;
+                        }
+                        Ok(event) => {
+                            let packet = wire::encode(&Packet { version: VERSION, body: event })?;
+                            ws.send(tungstenite::Message::Binary(packet.into()))?;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => break 'stream,
                     }
-                    Ok(event) => {
-                        let packet = wire::encode(&Packet { version: VERSION, body: event })?;
-                        ws.send(tungstenite::Message::Binary(packet.into()))?;
+                }
+                use std::io::ErrorKind;
+                match ws.read() {
+                    Ok(tungstenite::Message::Ping(_)) => ws.flush()?,
+                    Ok(
+                        tungstenite::Message::Pong(_)
+                        | tungstenite::Message::Text(_)
+                        | tungstenite::Message::Binary(_),
+                    ) => {}
+                    Ok(tungstenite::Message::Close(_)) => break,
+                    Ok(_) => {}
+                    Err(tungstenite::Error::Io(error))
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        continue;
                     }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => break 'stream,
+                    Err(_) => break,
                 }
             }
-            use std::io::ErrorKind;
-            match ws.read() {
-                Ok(tungstenite::Message::Ping(_)) => ws.flush()?,
-                Ok(
-                    tungstenite::Message::Pong(_)
-                    | tungstenite::Message::Text(_)
-                    | tungstenite::Message::Binary(_),
-                ) => {}
-                Ok(tungstenite::Message::Close(_)) => break,
-                Ok(_) => {}
-                Err(tungstenite::Error::Io(error))
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                {
-                    continue;
-                }
-                Err(_) => break,
-            }
-        }
+            Ok(())
+        })();
         // Dropping the session fails its pending queries promptly.
         self.clients.disconnect(&device, generation);
         let _ = ws.close(None);
-        Ok(())
+        result
     }
 
     /// Binds before opening the store and resuming work, so a failed bind has no side effects.

@@ -98,6 +98,28 @@ fn token_counts_are_grouped_by_thousands() {
 }
 
 #[test]
+fn version_stamp_prefers_the_daemon_build_and_falls_back_to_this_client() {
+    let mut overview = Overview {
+        app_version: "9.9.9".into(),
+        commit_sha: "abc123".into(),
+        ..Overview::default()
+    };
+    assert_eq!(version_stamp(&overview), "Version 9.9.9 · commit abc123");
+
+    overview.app_version.clear();
+    overview.commit_sha.clear();
+    let client_stamp = if crate::COMMIT_SHA == "unknown" {
+        format!("Version {}", crate::APP_VERSION)
+    } else {
+        format!("Version {} · commit {}", crate::APP_VERSION, crate::COMMIT_SHA)
+    };
+    assert_eq!(version_stamp(&overview), client_stamp);
+
+    overview.commit_sha = "unknown".into();
+    assert_eq!(version_stamp(&overview), format!("Version {}", crate::APP_VERSION));
+}
+
+#[test]
 fn labels_and_cost_format_the_composer_strings() {
     assert_eq!(effort_label(Effort::Low), "Low thinking");
     assert_eq!(effort_label(Effort::Medium), "Medium thinking");

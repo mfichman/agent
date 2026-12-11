@@ -147,8 +147,8 @@ pub struct Directory {
 pub enum ServerEvent {
     /// Daemon state changed; clients refresh with List/Open on this, not on a timer.
     Changed,
-    /// Full pending-query snapshot on (re)subscribe: forget queries absent here,
-    /// show queries present here. Replaces repeated polling snapshots.
+    /// Full pending-query snapshot on subscription or approval settlement.
+    /// Clients forget absent queries and show the ones listed here.
     Snapshot(Vec<ClientQuery>),
     /// One new client query, capability-filtered by the daemon.
     Query(ClientQuery),
@@ -214,6 +214,12 @@ pub struct Overview {
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
     pub providers: Vec<ProviderStatus>,
+    /// The daemon's package version. Empty when the daemon did not report one.
+    #[serde(default)]
+    pub app_version: String,
+    /// The commit the daemon was built from. Empty when the daemon did not report one.
+    #[serde(default)]
+    pub commit_sha: String,
 }
 
 impl Overview {

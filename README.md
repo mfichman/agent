@@ -32,9 +32,31 @@ Put the certificate and key where `cert` and `key` point, then start the app. It
 
 Use `agent ui [DATA]` to open a desktop window. The supervisor runs one daemon per data directory and connects each window to it. `agent serve [DATA]` starts the supervisor in the foreground for headless use. Closing desktop windows leaves the daemon running. Use `agent stop [DATA]` to stop it and close its windows.
 
-To update a running app, run `agent restart DATA all` from the rebuilt executable. Use `daemon` to restart just the daemon without restarting the supervisor, or `ui` to reopen the current desktop windows. Open windows reconnect after a daemon-only restart. The supervisor stages the new executable under `DATA/.supervisor`, so a desktop launch leaves the original executable available for rebuilding or replacement. For a foreground `serve` on Windows, build the update at a separate path and run `restart` from there.
+On Windows, run `powershell -ExecutionPolicy Bypass -File .\start.ps1` from the repository root to build the release and open a window. Add `-BuildOnly` to build without launching.
 
-On Windows, `powershell -ExecutionPolicy Bypass -File start.ps1` rebuilds the compressed browser bundle, links it into a release build of `agent.exe`, and opens a window. Append `-BuildOnly` to build without launching, or `-Restart daemon`, `-Restart ui`, or `-Restart all` to apply the build to an already running app. The desktop supervisor logs to `data/.supervisor/supervisor.log`.
+### Restart or update
+
+With the app running, run one of these commands from the repository root on Windows. Each command rebuilds `agent.exe` and the embedded browser bundle before applying the update.
+
+| Command | What restarts |
+| --- | --- |
+| `powershell -ExecutionPolicy Bypass -File .\start.ps1 -Restart daemon` | The daemon. Open desktop windows reconnect automatically. |
+| `powershell -ExecutionPolicy Bypass -File .\start.ps1 -Restart ui` | All open desktop windows. |
+| `powershell -ExecutionPolicy Bypass -File .\start.ps1 -Restart all` | The daemon and all open desktop windows. |
+
+If you already built the update, run `restart` from the new executable. This command restarts the daemon for the default `data` directory.
+
+```powershell
+.\target\release\agent.exe restart data daemon
+```
+
+Replace `daemon` with `ui` or `all` to select the other restart modes. Use the same data directory you passed to `agent ui` or `agent serve`. On Windows, if you started the supervisor with foreground `agent serve`, build the update at a separate path and run `restart` from that executable.
+
+To restart the supervisor itself, run `agent stop DATA` and then `agent ui DATA` or `agent serve DATA`. For desktop launches, the supervisor log is at `DATA/.supervisor/supervisor.log`.
+
+On Windows, point any program-based inbound firewall rule for the daemon at `DATA/.supervisor/supervisor.exe`. The supervisor uses that path for the daemon across updates. Restart the supervisor once when upgrading from a build that used a different daemon path for each update.
+
+### Desktop workbench
 
 Project tabs sit above the conversation pane. The left sidebar starts directly below the title bar and shows only the selected project's chats. Each tab opens its latest chat on the first visit and remembers the last chat you opened and your unsent draft while the window is open. Clipmaxxer 9000 names a new chat after its first message. The window follows the OS light or dark theme. Amber marks only work in progress and questions waiting for you. Tool runs appear individually while the agent is working. When the turn ends, they fold into a single summary you can expand. Select any individual run to see its input and output.
 
@@ -69,7 +91,7 @@ Use Windows paths on a Windows daemon. `agent help` lists all commands.
 
 Before executing a valid `run` call, the daemon classifies the command locally (no model call). Clearly read-only commands (`git status`/`diff`/`log`, `rg`, `ls`, `Get-Content`, `--version`/`--help`, …) and routine in-project build/test commands (`cargo test`/`check`/`build`/`clippy`, `pytest`, `go test`) run automatically, provided their arguments stay inside the project. Everything ambiguous then goes to a model review (the current request and command details, billed to the thread's usage) unless the user has previously approved the same command, which is remembered and checked first so it costs no model call. Commands the review clears run automatically; approving a command at the prompt remembers it the same way, denials are never remembered.
 
-Destructive or risky commands always prompt, with the reason shown: deletes (`rm`, `Remove-Item`, `git clean`, `git reset --hard`, force-push), writes that truncate or overwrite (`> file` redirects, `Set-Content`/`Out-File`, `cp`/`mv`, `sed -i`), downloads and remote/dynamic execution (`curl`/`wget`, `iex`, encoded PowerShell), and system changes (privilege elevation, registry, killing processes, shutdown). Neither a remembered approval nor a SAFE review can bypass these, and approving one is not remembered, so you are asked each time. When a command needs approval or the review fails, a paired desktop or browser workbench shows the thread, executable, arguments, working directory, and timeout. **Run once** approves that command. **Deny** skips it, as does stopping, disconnecting, or timing out while approval is pending. Without a compatible workbench, the daemon returns a tool error. Commands run with the daemon's OS permissions. The local classification is a guardrail against accidental damage, not a sandbox: an automatically approved build or test still executes project code (build scripts and test binaries), just as `edit_file` already writes project files without asking.
+Destructive or risky commands always prompt, with the reason shown: deletes (`rm`, `Remove-Item`, `git clean`, `git reset --hard`, force-push), writes that truncate or overwrite (`> file` redirects, `Set-Content`/`Out-File`, `cp`/`mv`, `sed -i`), downloads and remote/dynamic execution (`curl`/`wget`, `iex`, encoded PowerShell), and system changes (privilege elevation, registry, killing processes, shutdown). Neither a remembered approval nor a SAFE review can bypass these, and approving one is not remembered, so you are asked each time. When a command needs approval or the review fails, every connected workbench that supports approvals shows the thread, executable, arguments, working directory, and timeout. Workbenches that connect while approval is pending also see the prompt. The first **Run once** or **Deny** response settles the request and dismisses the other prompts. Stopping the run or letting approval time out skips the command. Without a compatible workbench at the start of approval, the daemon returns a tool error. Commands run with the daemon's OS permissions. The local classification is a guardrail against accidental damage, not a sandbox: an automatically approved build or test still executes project code (build scripts and test binaries), just as `edit_file` already writes project files without asking.
 
 ## Web search and image tools
 

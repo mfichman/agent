@@ -131,3 +131,59 @@ fn capabilities_response_types_and_replacement_are_checked() -> Result<()> {
     assert_eq!(clients.list().iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a"]);
     Ok(())
 }
+
+#[test]
+fn command_approvals_reach_every_approver_and_close_after_the_first_answer() -> Result<()> {
+    let clients = Arc::new(ConnectedClients::default());
+    let approver = |id| {
+        let mut client = info(id);
+        client.capabilities.push(Capability::ApproveRun);
+        client
+    };
+    let (generation, first, _) = subscribe(&clients, approver("first"));
+    let (_, second, _) = subscribe(&clients, approver("second"));
+    let (_, observer, _) = subscribe(&clients, info("observer"));
+    let cancelled = Arc::new(CancelToken::new());
+    let start_approval = || {
+        let (clients, cancelled) = (clients.clone(), cancelled.clone());
+        thread::spawn(move || {
+            let command = RunCommand {
+                directory: ".".into(),
+                program: "git".into(),
+                args: vec!["status".into()],
+                timeout_secs: 5,
+            };
+            clients.approve_run(1, command, "test".into(), &cancelled)
+        })
+    };
+    let worker = start_approval();
+    let id = next_query(&first).id;
+    assert_eq!(next_query(&second).id, id);
+    assert!(matches!(observer.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    clients.disconnect("first", generation);
+    let (_, late, snapshot) = subscribe(&clients, approver("late"));
+    assert_eq!(snapshot.iter().map(|query| query.id).collect::<Vec<_>>(), [id]);
+    let reply = |approved| ClientReply { id, response: ClientResponse::RunApproval { approved } };
+    assert!(clients.reply("observer", reply(true)).is_err());
+    assert!(clients
+        .reply("second", ClientReply { id, response: ClientResponse::Answer(String::new()) })
+        .is_err());
+    clients.reply("second", reply(false))?;
+    assert!(!worker.join().unwrap()?);
+    assert!(clients.reply("late", reply(true)).is_err());
+    let dismissed = |events: &mpsc::Receiver<ServerEvent>| {
+        assert!(
+            matches!(events.recv_timeout(Duration::from_secs(2)), Ok(ServerEvent::Snapshot(queries)) if queries.is_empty())
+        );
+    };
+    dismissed(&second);
+    dismissed(&late);
+
+    let worker = start_approval();
+    assert_eq!(next_query(&second).id, next_query(&late).id);
+    cancelled.cancel();
+    assert!(worker.join().unwrap().unwrap_err().to_string().contains("cancelled"));
+    dismissed(&second);
+    dismissed(&late);
+    Ok(())
+}

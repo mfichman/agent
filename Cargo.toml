@@ -8,7 +8,7 @@ default-run = "agent"
 
 [features]
 default = ["host", "ui"]
-host = ["dep:rusqlite", "dep:reqwest", "dep:ignore", "dep:regex", "dep:tempfile", "dep:command-group", "dep:qrcode", "dep:httparse", "dep:image", "dep:html5ever", "dep:markup5ever_rcdom", "dep:windows-sys"]
+host = ["dep:rusqlite", "dep:reqwest", "dep:ignore", "dep:regex", "dep:tempfile", "dep:command-group", "dep:qrcode", "dep:httparse", "dep:image", "dep:html5ever", "dep:markup5ever_rcdom", "dep:windows-sys", "dep:libc"]
 ui = ["dep:gpui", "dep:gpui-platform", "dep:gpui-component", "dep:gpui-kit-assets", "dep:futures"]
 web = ["ui", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:gloo-timers", "dep:gpui-web", "dep:wgpu"]
 # Lets `AGENT_UI_SNAPSHOT=out.png` save the first frames to a file, for checking the UI without a screen.
@@ -50,7 +50,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = "0.13.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_Threading"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }

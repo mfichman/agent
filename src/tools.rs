@@ -2,7 +2,7 @@ use crate::{
     connected_clients::ConnectedClients,
     lock,
     protocol::{AttachmentImage, ToolCall, ToolImage},
-    protocol::{Capability, ClientRequest, ClientResponse, RunCommand},
+    protocol::{ClientRequest, RunCommand},
     store::{SqliteMemory, Store, SQL_DEFAULT_BYTES, SQL_MAX_BYTES, SQL_MIN_BYTES},
     CancelToken,
 };
@@ -149,19 +149,11 @@ impl Tools<'_> {
             if self.cancelled.is_cancelled() {
                 bail!("Run cancelled");
             }
-            let client = self
-                .clients
-                .list()
-                .into_iter()
-                .find(|client| client.capabilities.contains(&Capability::ApproveRun))
-                .context("Command requires approval, but no approval-capable workbench is connected")?;
             let reason = match tier {
                 policy::Tier::Ask(reason) => reason.to_string(),
                 _ => "Model review did not auto-approve it".to_string(),
             };
-            let request = ClientRequest::ApproveRun { thread: self.thread, command: command.clone(), reason };
-            let response = self.clients.query(&client.id, request, self.cancelled)?;
-            if !matches!(response, ClientResponse::RunApproval { approved: true }) {
+            if !self.clients.approve_run(self.thread, command.clone(), reason, self.cancelled)? {
                 bail!("User denied the command");
             }
             if matches!(tier, policy::Tier::Review) {

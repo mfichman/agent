@@ -19,6 +19,11 @@ const TICK: Duration = Duration::from_millis(100);
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(35);
 const RUNTIME: &str = ".supervisor";
+// Older Windows installs already use this path in the daemon's firewall rule.
+#[cfg(windows)]
+const DAEMON_EXECUTABLE: &str = "supervisor.exe";
+#[cfg(not(windows))]
+const DAEMON_EXECUTABLE: &str = "daemon";
 
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
@@ -115,7 +120,7 @@ pub fn open_window(data: &Path) -> Result<()> {
     let launcher = env::current_exe()?;
     let mut child = if let Some(lock) = try_supervisor_lock(&data)? {
         remove_if_present(&runtime.join("endpoint.json"))?;
-        let executable = runtime.join(format!("supervisor{}", env::consts::EXE_SUFFIX));
+        let executable = runtime.join(format!("manager{}", env::consts::EXE_SUFFIX));
         // A running executable is locked on Windows. Keep the launcher and build output free.
         fs::copy(&launcher, &executable)?;
         let log = OpenOptions::new().create(true).append(true).open(runtime.join("supervisor.log"))?;
@@ -279,20 +284,35 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(data: &Path, program: Arc<Program>, role: &str, window: Option<usize>) -> Result<Self> {
-        let mut command = worker_command(&program.path);
+    fn start(data: &Path, executable: &Path, role: &str, window: Option<usize>) -> Result<Child> {
+        let mut command = worker_command(executable);
         command.arg(role).arg(data).stdin(Stdio::piped());
         if let Some(window) = window {
             command.arg(window.to_string());
         }
-        let child = command.spawn().with_context(|| format!("Starting {role}"))?;
+        command.spawn().with_context(|| format!("Starting {role}"))
+    }
+
+    fn start_window(data: &Path, program: Arc<Program>, slot: usize) -> Result<Self> {
+        let child = Self::start(data, &program.path, "--worker-ui", Some(slot))?;
         Ok(Self { child, program })
     }
 
     fn start_daemon(data: &Path, program: Arc<Program>) -> Result<Self> {
-        let ready = data.join(RUNTIME).join("daemon-ready");
+        let runtime = data.join(RUNTIME);
+        let executable = runtime.join(DAEMON_EXECUTABLE);
+        {
+            // Wait out any worker left by an interrupted supervisor. Windows locks running
+            // executables and keys application firewall rules by the executable's path.
+            let _lock = lock_daemon(data)?;
+            let copy = NamedTempFile::new_in(&runtime)?;
+            fs::copy(&program.path, copy.path()).context("Copying the daemon executable")?;
+            copy.persist(&executable).context("Installing the daemon executable")?;
+        }
+        let ready = runtime.join("daemon-ready");
         remove_if_present(&ready)?;
-        let mut worker = Self::start(data, program, "--worker-daemon", None)?;
+        let child = Self::start(data, &executable, "--worker-daemon", None)?;
+        let mut worker = Self { child, program };
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
             if let Some(status) = worker.child.try_wait()? {
@@ -379,7 +399,7 @@ impl Supervisor {
             self.ui_program = Program::stage(&self.data, executable, true)?;
         }
         let slot = (1..).find(|slot| !self.windows.contains_key(slot)).unwrap();
-        let window = Worker::start(&self.data, self.ui_program.clone(), "--worker-ui", Some(slot))?;
+        let window = Worker::start_window(&self.data, self.ui_program.clone(), slot)?;
         self.windows.insert(slot, window);
         Ok(())
     }
@@ -404,7 +424,7 @@ impl Supervisor {
         if update_ui && program.ui {
             for (slot, worker) in &mut self.windows {
                 worker.stop()?;
-                *worker = Worker::start(&self.data, program.clone(), "--worker-ui", Some(*slot))?;
+                *worker = Worker::start_window(&self.data, program.clone(), *slot)?;
             }
             self.ui_program = program;
         }

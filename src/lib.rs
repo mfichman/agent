@@ -1,3 +1,9 @@
+/// The package version from `Cargo.toml`, shown in Settings as part of the build stamp.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The commit this build was made from (see `build.rs`), or `unknown` when it could
+/// not be determined. Shown in Settings as part of the build stamp.
+pub const COMMIT_SHA: &str = env!("AGENT_COMMIT_SHA");
+
 pub mod protocol;
 pub mod session;
 pub mod wire;

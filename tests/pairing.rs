@@ -104,6 +104,9 @@ fn daemon_serves_the_app_and_paired_rpc_over_tls_on_every_listener() -> Result<(
         .build()?;
     let primary = addresses.recv_timeout(Duration::from_secs(10))?;
     let extra = addresses.recv_timeout(Duration::from_secs(10))?;
+    let daemon_file = if cfg!(windows) { "supervisor.exe" } else { "daemon" };
+    let daemon_exe = data.path().join(".supervisor").join(daemon_file);
+    assert!(daemon_exe.is_file());
     // Preserve the endpoint across restart so the original stream must reconnect to it.
     config.listen = vec![primary, extra];
     std::fs::write(data.path().join("config.toml"), toml::to_string(&config)?)?;
@@ -142,6 +145,7 @@ fn daemon_serves_the_app_and_paired_rpc_over_tls_on_every_listener() -> Result<(
     assert!(restart.status.success(), "{}", String::from_utf8_lossy(&restart.stderr));
     assert_eq!(addresses.recv_timeout(Duration::from_secs(10))?, primary);
     assert_eq!(addresses.recv_timeout(Duration::from_secs(10))?, extra);
+    assert_eq!(std::fs::read(&daemon_exe)?, std::fs::read(&candidate)?);
     let (send, received) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = send.send(events.next_event());

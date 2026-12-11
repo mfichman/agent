@@ -99,6 +99,7 @@ dependencies = [
  "ignore",
  "image",
  "js-sys",
+ "libc",
  "markup5ever_rcdom",
  "qrcode",
  "rcgen",
