@@ -1,4 +1,4 @@
-use super::{palette, semibold};
+use super::{mobile_layout, palette, semibold};
 use crate::protocol::Directory;
 use gpui::{
     div, prelude::*, px, App, Context, Entity, EventEmitter, MouseButton, ScrollHandle, Subscription, Window,
@@ -180,7 +180,8 @@ fn same_folder(a: &str, b: &str) -> bool {
 }
 
 impl Render for ProjectDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mobile = mobile_layout(window);
         let p = palette(cx);
         let matches = self.matches(cx);
         let (_, typed) = self.parts(cx);
@@ -190,7 +191,7 @@ impl Render for ProjectDialog {
             let open = name.clone();
             h_flex()
                 .id(("folder", index))
-                .h(px(30.))
+                .h(px(if mobile { 38. } else { 30. }))
                 .px_2p5()
                 .gap_2()
                 .rounded(px(6.))
@@ -213,13 +214,13 @@ impl Render for ProjectDialog {
         let add = Button::new("add-project")
             .label("Add project")
             .primary()
-            .small()
+            .when(!mobile, |button| button.small())
             .disabled(self.query.read(cx).value().trim().is_empty())
             .on_click(cx.listener(|this, _, _, cx| this.submit(cx)));
         let cancel = Button::new("cancel-project")
             .label("Cancel")
             .ghost()
-            .small()
+            .when(!mobile, |button| button.small())
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ProjectDialogEvent::Cancel)));
         v_flex()
             .id("project-dialog")
@@ -264,7 +265,11 @@ impl Render for ProjectDialog {
                             this.name.update(cx, |state, cx| state.focus(window, cx));
                         }
                     }))
-                    .child(Input::new(&self.query).aria_label("Project folder")),
+                    .child(
+                        Input::new(&self.query)
+                            .aria_label("Project folder")
+                            .when(mobile, |input| input.large()),
+                    ),
             )
             .child(
                 div()
@@ -278,7 +283,7 @@ impl Render for ProjectDialog {
                         div().px_2p5().py_2().text_size(px(13.)).text_color(p.muted).child(text)
                     })),
             )
-            .child(Input::new(&self.name).aria_label("Project name"))
+            .child(Input::new(&self.name).aria_label("Project name").when(mobile, |input| input.large()))
             .child(
                 h_flex()
                     .gap_2()

@@ -57,6 +57,8 @@ use std::{
 const APP_TITLE: &str = "Clipmaxxer 9000";
 const DEFAULT_SIDEBAR_WIDTH: Pixels = px(248.);
 
+/// Phone-sized browser windows get slightly larger buttons and controls than the
+/// dense desktop sizes, so thumbs can hit them; desktop layouts keep `mobile == false`.
 fn mobile_layout(window: &Window) -> bool {
     cfg!(target_arch = "wasm32") && window.viewport_size().width < px(768.)
 }
@@ -664,11 +666,11 @@ impl Render for Workbench {
         }
         let p = palette(cx);
         let body = if self.connected && self.show_settings {
-            self.settings(&p, cx).into_any_element()
+            self.settings(&p, mobile_layout(window), cx).into_any_element()
         } else if self.connected {
             self.chat_panes(&p, window, cx).into_any_element()
         } else {
-            self.connect_screen(&p, cx).into_any_element()
+            self.connect_screen(&p, mobile_layout(window), cx).into_any_element()
         };
         // Keep the folder picker scrim below the title bar so window controls remain available.
         let content = div().relative().flex_1().min_h_0().child(body).when(self.adding_project, |content| {

@@ -45,6 +45,11 @@
     #pairing-link { box-sizing: border-box; width: min(32em, calc(100vw - 40px)); height: 8em; padding: 10px; font: 16px ui-monospace, monospace; color: inherit; background: #23262a; border: 1px solid #3a3e44; border-radius: 10px; }
     #pairing-actions { display: flex; gap: 12px; }
     #pairing button { padding: 10px 18px; font: inherit; border-radius: 10px; border: 0; }
+    /* Slightly taller tap targets on phones, matching the app's mobile layout breakpoint. */
+    @media (max-width: 767px) {
+      #reload { min-height: 44px; padding: 10px 20px; }
+      #pairing button { min-height: 44px; padding: 12px 22px; }
+    }
     #pairing-connect { background: #e8a33d; color: #17191c; }
     #pairing-error { color: #f08a7e !important; }
   </style>
